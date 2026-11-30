@@ -7,7 +7,7 @@ VERSION ?= 0.1.0
 release:
 	@rm -rf dist
 	@mkdir -p dist
-	@cp module.yaml openapi.json dist/
+	@cp module.yaml openapi.json orca_prusaraker_agent.py dist/
 	GOOS=linux GOARCH=amd64 $(GO) build -trimpath -o dist/prusaraker_linux_amd64 .
 	GOOS=linux GOARCH=amd64 $(GO) build -trimpath -o dist/prusaraker-proxy_linux_amd64 ./cmd/prusaraker-proxy
 
@@ -21,6 +21,7 @@ build-proxy:
 
 test:
 	$(GO) test ./...
+	python3 -m unittest discover -s tests -p 'test_*.py'
 
 clean:
 	rm -rf dist

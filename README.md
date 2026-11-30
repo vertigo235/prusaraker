@@ -1,9 +1,8 @@
 # Prusaraker
 
 A third-party Prusa Connect extension that presents each local printer as a
-Moonraker endpoint for OrcaSlicer. The companion proxy gives each printer a
-stable host:port address, which is required by OrcaSlicer's Moonraker printer
-agent.
+Moonraker endpoint for OrcaSlicer. It includes an experimental Python printer
+agent that preserves the full `print_host` URL, including the printer path.
 
 It provides:
 
@@ -27,7 +26,7 @@ make release
 ```
 
 The release directory is `dist/` and currently targets Linux amd64. It
-contains both the Prusa Connect module and `prusaraker-proxy`.
+contains the Prusa Connect module and the optional `prusaraker-proxy` fallback.
 
 ## Install
 
@@ -50,10 +49,29 @@ The API credential entered in OrcaSlicer must be a Prusa Connect API
 credential that can view and operate the printer and reach the module resource.
 OrcaSlicer sends it as `X-Api-Key`.
 
-### Moonraker printer-agent bridge
+### Python printer agent
 
-OrcaSlicer's Moonraker printer agent strips URL paths and connects to only
-`host:port`. Run the companion proxy with one listener per printer:
+The custom OrcaSlicer branch has a Python printer-agent capability. Install
+`orca_prusaraker_agent.py` through OrcaSlicer's plugin dialog. It reads the
+active printer preset's complete `print_host`, sends the API key as
+`X-Api-Key`, polls status and `lane_data`, and emits the normal Orca printer
+callbacks. This avoids the built-in Moonraker agent's path stripping.
+
+For the local deployment, the plugin requests access to `localhost` and
+`127.0.0.1`; configure the preset with a local URL such as:
+
+```text
+http://127.0.0.1:8090/api/v1/modules/com.github.aux.vertigo235.prusaraker/PRINTER_ID
+```
+
+The Python agent is currently a prototype and needs live Orca testing before
+replacing the proxy in production. Multiple printers using the same host and
+port may still need distinct hostnames so Orca gives them distinct device IDs.
+
+### Moonraker printer-agent bridge fallback
+
+OrcaSlicer's built-in Moonraker printer agent strips URL paths and connects to
+only `host:port`. Run the companion proxy with one listener per printer:
 
 ```json
 {
