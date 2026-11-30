@@ -220,6 +220,7 @@ func (m *module) databaseItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *module) upload(w http.ResponseWriter, r *http.Request) {
+	_ = sweepUploads(filepath.Join(m.dataDir(), "print"), 24*time.Hour)
 	d, err := m.device(r)
 	if err != nil {
 		writeDeviceError(w, err)

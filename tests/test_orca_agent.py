@@ -43,6 +43,11 @@ class AgentHelpersTest(unittest.TestCase):
         agent = self.agent_module.PrusaRakerAgent()
         self.assertTrue(agent.base_initialized)
 
+    def test_safe_remote_name_requires_usb_root_file(self):
+        self.assertEqual(self.agent_module._safe_remote_name("usb/benchy.gcode"), "benchy.gcode")
+        self.assertEqual(self.agent_module._safe_remote_name("usb/nested/benchy.gcode"), "")
+        self.assertEqual(self.agent_module._safe_remote_name(""), "")
+
     def test_normalize_color(self):
         self.assertEqual(self.agent_module._normalize_color("#112233"), "112233FF")
         self.assertEqual(self.agent_module._normalize_color("0x11223344"), "11223344")
