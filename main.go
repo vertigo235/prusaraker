@@ -497,12 +497,12 @@ func (m *module) readUpload(r *http.Request) (uploadFile, error) {
 				return uploadFile{}, errors.New("only the gcodes root is supported")
 			}
 		case "path":
-			value, readErr := io.ReadAll(io.LimitReader(part, 4096))
+			value, readErr := io.ReadAll(io.LimitReader(part, 4097))
 			part.Close()
 			if readErr != nil {
 				return uploadFile{}, readErr
 			}
-			if strings.TrimSpace(string(value)) != "" {
+			if len(value) > 4096 || strings.TrimSpace(string(value)) != "" {
 				return uploadFile{}, errors.New("only USB-root uploads are supported")
 			}
 		case "print":
