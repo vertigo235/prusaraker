@@ -57,6 +57,14 @@ func TestSDCardPrintFilename(t *testing.T) {
 	}
 }
 
+func TestStrictFilenameRejectsNonRootPaths(t *testing.T) {
+	for _, name := range []string{"/", "usb/benchy.gcode", `usb\\benchy.gcode`, ".benchy.gcode"} {
+		if _, err := strictFilename(name); err == nil {
+			t.Errorf("strictFilename(%q) accepted", name)
+		}
+	}
+}
+
 func TestSafeFilenameRejectsEmptyAndAcceptsBasename(t *testing.T) {
 	if got, err := safeFilename("folder\\benchy.gcode"); err != nil || got != "benchy.gcode" {
 		t.Fatalf("safeFilename() = %q, %v", got, err)

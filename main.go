@@ -309,7 +309,15 @@ func (m *module) gcodeScript(w http.ResponseWriter, r *http.Request) {
 	}
 
 	script := strings.TrimSpace(body.Script)
-	if filename, ok := sdcardPrintFilename(script); ok {
+	if strings.HasPrefix(strings.ToUpper(script), "SDCARD_PRINT_FILE") {
+		filename, ok := sdcardPrintFilename(script)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{
+				"code": -32602, "message": "invalid SDCARD_PRINT_FILE command",
+			}})
+			return
+		}
+
 		d, err := m.device(r)
 		if err != nil {
 			writeDeviceError(w, err)
@@ -743,7 +751,7 @@ func safeFilename(name string) (string, error) {
 
 func strictFilename(name string) (string, error) {
 	normalized := strings.ReplaceAll(name, "\\", "/")
-	if normalized == "" || normalized != filepath.Base(normalized) || normalized == "." || normalized == ".." || strings.ContainsAny(normalized, "\x00\r\n") {
+	if normalized == "" || strings.Contains(normalized, "/") || normalized == "." || normalized == ".." || normalized[0] == '.' || normalized[0] == ' ' || strings.ContainsAny(normalized, "\x00\r\n") {
 		return "", errors.New("file name must be a plain USB-root filename")
 	}
 	return normalized, nil

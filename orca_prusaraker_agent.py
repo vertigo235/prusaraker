@@ -43,6 +43,10 @@ class UploadCancelled(Exception):
     pass
 
 
+class StaleConnection(Exception):
+    pass
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, *_args, **_kwargs):
         return None
@@ -563,7 +567,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             api_key = self._api_key
             ca_file = self._ca_file
             ready_generation = self._ready_generation
-        if not base_url or not dev_id or (expected_dev_id and expected_dev_id != dev_id):
+        if not expected_dev_id or not base_url or not dev_id or expected_dev_id != dev_id:
             raise RuntimeError("PrusaRaker is not connected to the requested printer")
         if ready_generation != generation:
             raise RuntimeError("PrusaRaker has not completed its readiness probe")
@@ -599,10 +603,13 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             if update_fn:
                 update_fn(0, 0, "Preparing...")
                 update_fn(1, 0, "Uploading G-code...")
-            response = self._upload_multipart(source, name, start, cancel_fn, base_url, api_key, ca_file)
+            guard = lambda: self._connection_snapshot(dev_id)[0] == generation
+            response = self._upload_multipart(source, name, start, cancel_fn, guard, base_url, api_key, ca_file)
             if update_fn:
                 update_fn(6, 100, "Print queued" if start else "File uploaded")
             return SUCCESS
+        except StaleConnection:
+            return CONNECT_FAILED
         except UploadCancelled:
             return ERR_CANCELLED
         except (OSError, zipfile.BadZipFile, ValueError):
@@ -617,7 +624,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
                 except OSError:
                     pass
 
-    def _upload_multipart(self, source, name, start, cancel_fn, base_url, api_key, ca_file):
+    def _upload_multipart(self, source, name, start, cancel_fn, guard_fn, base_url, api_key, ca_file):
         parsed = urllib.parse.urlsplit(self._url(base_url, "/server/files/upload"))
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError("upload URL is invalid")
@@ -643,6 +650,8 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         headers = self._headers(api_key)
         headers.update({"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(len(prefix) + len(file_header) + size + len(suffix))})
         try:
+            if guard_fn and not guard_fn():
+                raise StaleConnection()
             connection.request("POST", parsed.path or "/", headers=headers)
             connection.send(prefix)
             connection.send(file_header)
@@ -654,6 +663,10 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
                     if not chunk:
                         break
                     connection.send(chunk)
+                    if guard_fn and not guard_fn():
+                        raise StaleConnection()
+            if guard_fn and not guard_fn():
+                raise StaleConnection()
             connection.send(suffix)
             response = connection.getresponse()
             body = response.read()
@@ -709,7 +722,9 @@ def _safe_upload_name(value, extension):
 
 
 def _safe_remote_name(value):
-    raw = str(value or "").replace("\\", "/")
+    raw = str(value or "")
+    if "\\" in raw:
+        return ""
     if raw.startswith("usb/"):
         raw = raw[4:]
     if not raw or "/" in raw or raw in {".", ".."}:
