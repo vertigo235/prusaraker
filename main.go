@@ -496,6 +496,15 @@ func (m *module) readUpload(r *http.Request) (uploadFile, error) {
 			if root := strings.TrimSpace(string(value)); root != "" && root != "gcodes" {
 				return uploadFile{}, errors.New("only the gcodes root is supported")
 			}
+		case "path":
+			value, readErr := io.ReadAll(io.LimitReader(part, 4096))
+			part.Close()
+			if readErr != nil {
+				return uploadFile{}, readErr
+			}
+			if strings.TrimSpace(string(value)) != "" {
+				return uploadFile{}, errors.New("only USB-root uploads are supported")
+			}
 		case "print":
 			value, readErr := io.ReadAll(io.LimitReader(part, 4096))
 			part.Close()
@@ -757,7 +766,7 @@ func safeFilename(name string) (string, error) {
 
 func strictFilename(name string) (string, error) {
 	normalized := strings.ReplaceAll(name, "\\", "/")
-	if normalized == "" || len([]byte(normalized)) > 245 || strings.Contains(normalized, "/") || normalized == "." || normalized == ".." || normalized[0] == '.' || normalized[0] == ' ' || strings.IndexFunc(normalized, func(r rune) bool {
+	if normalized == "" || len([]byte(normalized)) > 245 || strings.TrimSpace(normalized) != normalized || strings.Contains(normalized, "/") || normalized == "." || normalized == ".." || normalized[0] == '.' || normalized[0] == ' ' || strings.IndexFunc(normalized, func(r rune) bool {
 		return r < 0x20 || r == 0x7f || strings.ContainsRune("\"#;*", r)
 	}) >= 0 {
 		return "", errors.New("file name must be a plain USB-root filename")

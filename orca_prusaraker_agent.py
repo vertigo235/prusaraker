@@ -271,7 +271,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
                 update_fn(6, 100, "Print queued")
             return SUCCESS
         except Exception as error:
-            if cancel_fn and cancel_fn():
+            if not request_started and cancel_fn and cancel_fn():
                 return ERR_CANCELLED
             if not request_started:
                 return CONNECT_FAILED

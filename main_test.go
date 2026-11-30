@@ -65,7 +65,7 @@ func TestSDCardPrintFilename(t *testing.T) {
 }
 
 func TestStrictFilenameRejectsNonRootPaths(t *testing.T) {
-	for _, name := range []string{"/", "usb/benchy.gcode", `usb\\benchy.gcode`, ".benchy.gcode", "part*.gcode", "part\t.gcode", strings.Repeat("a", 246)} {
+	for _, name := range []string{"/", "usb/benchy.gcode", `usb\\benchy.gcode`, ".benchy.gcode", "part*.gcode", "part\t.gcode", "part.gcode ", strings.Repeat("a", 246)} {
 		if _, err := strictFilename(name); err == nil {
 			t.Errorf("strictFilename(%q) accepted", name)
 		}
