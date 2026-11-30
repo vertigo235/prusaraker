@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/prusa3d/prusa-connect/sdk/connectorapi"
 	"github.com/prusa3d/prusa-connect/sdk/deviceapi"
@@ -98,8 +99,12 @@ func (m *module) methods() wirerpc.Methods {
 			if grants.Data == "" {
 				return errors.New("prusaraker needs a data directory for uploaded files")
 			}
-			if err := os.MkdirAll(filepath.Join(grants.Data, "print"), 0o750); err != nil {
+			printDir := filepath.Join(grants.Data, "print")
+			if err := os.MkdirAll(printDir, 0o750); err != nil {
 				return fmt.Errorf("make print directory: %w", err)
+			}
+			if err := sweepUploads(printDir, 24*time.Hour); err != nil {
+				return fmt.Errorf("clean staged uploads: %w", err)
 			}
 			m.mu.Lock()
 			m.data = grants.Data
@@ -286,6 +291,22 @@ func (m *module) gcodeScript(w http.ResponseWriter, r *http.Request) {
 	}
 
 	script := strings.TrimSpace(body.Script)
+	if filename, ok := sdcardPrintFilename(script); ok {
+		d, err := m.device(r)
+		if err != nil {
+			writeDeviceError(w, err)
+			return
+		}
+		if _, err = m.devices.Print(r.Context(), deviceapi.PrintParams{
+			Principal: routesapi.PrincipalOf(r), ID: d.ID, Path: "usb/" + filename,
+		}); err != nil {
+			writeDeviceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{}})
+		return
+	}
+
 	verb := "core.command.send_gcode"
 	args := map[string]string{"gcode": script}
 	switch strings.ToUpper(script) {
@@ -319,6 +340,24 @@ func (m *module) gcodeScript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{}})
+}
+
+func sdcardPrintFilename(script string) (string, bool) {
+	const command = "SDCARD_PRINT_FILE"
+	if len(script) < len(command) || !strings.EqualFold(script[:len(command)], command) {
+		return "", false
+	}
+	rest := strings.TrimSpace(script[len(command):])
+	const argument = "FILENAME="
+	if len(rest) < len(argument) || !strings.EqualFold(rest[:len(argument)], argument) {
+		return "", false
+	}
+	quoted := strings.TrimSpace(rest[len(argument):])
+	if len(quoted) < 2 || quoted[0] != '"' || quoted[len(quoted)-1] != '"' || strings.Contains(quoted[1:len(quoted)-1], "\"") {
+		return "", false
+	}
+	filename, err := safeFilename(quoted[1 : len(quoted)-1])
+	return filename, err == nil
 }
 
 func (m *module) startPrint(w http.ResponseWriter, r *http.Request) {
@@ -458,6 +497,29 @@ func (m *module) uploadReader(r *http.Request) (io.Reader, func() error, error) 
 		return nil, nil, fmt.Errorf("open staged upload: %w", err)
 	}
 	return file, file.Close, nil
+}
+
+func sweepUploads(dir string, maxAge time.Duration) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), ".upload-") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.ModTime().Before(cutoff) {
+			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (m *module) dataDir() string {

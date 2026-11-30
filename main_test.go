@@ -48,6 +48,15 @@ func TestLaneDataExposesOneHeadWithoutAFeeder(t *testing.T) {
 	}
 }
 
+func TestSDCardPrintFilename(t *testing.T) {
+	if got, ok := sdcardPrintFilename(`SDCARD_PRINT_FILE FILENAME="benchy.gcode"`); !ok || got != "benchy.gcode" {
+		t.Fatalf("sdcardPrintFilename() = %q, %v", got, ok)
+	}
+	if got, ok := sdcardPrintFilename(`SDCARD_PRINT_FILE FILENAME="../benchy.gcode"`); !ok || got != "benchy.gcode" {
+		t.Fatalf("sdcardPrintFilename() sanitized path = %q, %v", got, ok)
+	}
+}
+
 func TestSafeFilenameRejectsEmptyAndAcceptsBasename(t *testing.T) {
 	if got, err := safeFilename("folder\\benchy.gcode"); err != nil || got != "benchy.gcode" {
 		t.Fatalf("safeFilename() = %q, %v", got, err)

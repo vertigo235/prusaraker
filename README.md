@@ -65,8 +65,11 @@ http://127.0.0.1:8090/api/v1/modules/com.github.aux.vertigo235.prusaraker/PRINTE
 ```
 
 The Python agent is currently a prototype and needs live Orca testing before
-replacing the proxy in production. Multiple printers using the same host and
-port may still need distinct hostnames so Orca gives them distinct device IDs.
+replacing the proxy in production. Give every printer a distinct hostname or
+port. Orca identifies devices by host and port, not by the URL path; if the
+active preset changes to another path without changing that identity, the
+agent fails closed and requires reconnecting instead of risking a print on the
+previous printer.
 
 ### Moonraker printer-agent bridge fallback
 
@@ -97,8 +100,10 @@ authentication and authorization.
 ## OrcaSlicer
 
 Select the **Moonraker** host type and use the proxy URL. The storage root is
-`gcodes`; OrcaSlicer uploads with `print=true` when sending a print. The
-Moonraker printer agent's filament sync reads:
+`gcodes`; storage/status/AMS operations are supported. The built-in agent's
+asynchronous `print=false` plus `SDCARD_PRINT_FILE` flow is not a reliable
+print-start contract through Prusa Connect, so use the Python agent for direct
+printing. The Moonraker printer agent's filament sync reads:
 
 ```text
 GET /server/database/item?namespace=lane_data
@@ -109,5 +114,6 @@ No WebSocket status stream is required for upload or filament synchronization.
 ## Deliberate limits
 
 This first version exposes only the Moonraker surface OrcaSlicer needs for
-printing and lane synchronization. It does not emulate arbitrary Moonraker
-extensions, g-code scripting, camera APIs, or a WebSocket monitor stream.
+storage, status, and lane synchronization. The command route supports named
+pause/resume/stop controls and single-line G-code; it does not emulate
+arbitrary Moonraker extensions, camera APIs, or a WebSocket monitor stream.

@@ -35,7 +35,8 @@ ERR_UPLOAD = -4020
 ERR_UNSUPPORTED = -7010
 CONNECT_FAILED = -2
 CONNECT_LOST = 2
-MAX_LANE_INDEX = 63
+# Orca's current Bambu-shaped parser uses signed 32-bit masks.
+MAX_LANE_INDEX = 30
 
 
 class UploadCancelled(Exception):
@@ -62,6 +63,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         self._base_url = ""
         self._api_key = ""
         self._ca_file = ""
+        self._server_version = "0.1.0"
         self._dev_id = ""
         self._selected_machine = ""
         self._on_local_connect = None
@@ -99,6 +101,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             self._base_url = base_url
             self._api_key = params.password or ""
             self._ca_file = params.ca_file or ""
+            self._server_version = "0.1.0"
             self._dev_id = params.dev_id
             self._selected_machine = params.dev_id
             self._poller = threading.Thread(
@@ -123,6 +126,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             self._base_url = ""
             self._api_key = ""
             self._ca_file = ""
+            self._server_version = "0.1.0"
             self._dev_id = ""
         stop.set()
         if poller and poller is not threading.current_thread():
@@ -131,13 +135,15 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
     def _run_connection(self, generation, stop, base_url, api_key, ca_file, dev_id):
         try:
             info = self._json_request("GET", "/server/info", base_url, api_key, ca_file)
+            state = str(info.get("result", {}).get("klippy_state", "ready")).lower()
+            if state in {"disconnected", "shutdown", "error"}:
+                raise RuntimeError(f"printer is not ready: {state}")
             if not self._is_current(generation, dev_id):
                 return
+            with self._lock:
+                self._server_version = str(info.get("result", {}).get("moonraker_version", "0.1.0"))
             self._emit_version(info, generation, dev_id)
-            try:
-                self._emit_status(generation, base_url, api_key, ca_file, dev_id)
-            except Exception as error:
-                self._report_error(generation, base_url, dev_id, str(error), failed=False)
+            self._emit_status(generation, base_url, api_key, ca_file, dev_id)
             if not self._is_current(generation, dev_id):
                 return
             self._emit_connect(0, dev_id, "0", generation)
@@ -196,17 +202,14 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             return CONNECT_FAILED
 
         if message.get("info", {}).get("command") == "get_version":
-            self._emit_version({}, generation, dev_id)
+            threading.Thread(target=self._emit_version_async, args=(generation, dev_id), daemon=True).start()
             return SUCCESS
 
         command = message.get("print", {}).get("command")
-        if command == "pushall":
-            try:
-                self._emit_status(generation, base_url, api_key, ca_file, dev_id)
-                return SUCCESS
-            except Exception as error:
-                self._report_error(generation, base_url, dev_id, str(error), failed=False)
-                return ERR_UPLOAD
+        pushing_command = message.get("pushing", {}).get("command")
+        if command == "pushall" or pushing_command == "pushall":
+            threading.Thread(target=self._emit_status_async, args=(generation, base_url, api_key, ca_file, dev_id), daemon=True).start()
+            return SUCCESS
 
         scripts = {
             "pause": "PAUSE",
@@ -217,12 +220,12 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         script = scripts.get(command)
         if script is None:
             return ERR_UNSUPPORTED
-        try:
-            self._json_request("POST", "/printer/gcode/script", base_url, api_key, ca_file, {"script": script})
-            return SUCCESS
-        except Exception as error:
-            self._report_error(generation, base_url, dev_id, str(error), failed=False)
-            return ERR_UPLOAD
+        threading.Thread(
+            target=self._run_script,
+            args=(generation, base_url, api_key, ca_file, dev_id, script),
+            daemon=True,
+        ).start()
+        return SUCCESS
 
     def start_local_print(self, params, update_fn, cancel_fn):
         return self._upload_print(params, update_fn, cancel_fn, True)
@@ -237,21 +240,20 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         return self._upload_print(params, update_fn, cancel_fn, True)
 
     def start_sdcard_print(self, params, update_fn, cancel_fn):
-        filename = os.path.basename(getattr(params, "filename", ""))
-        filename = _safe_upload_name(filename, ".gcode")
+        remote = getattr(params, "dst_file", "") or getattr(params, "filename", "")
+        filename = _safe_remote_name(remote)
         if not filename:
             return ERR_FILE_NOT_FOUND
         if cancel_fn and cancel_fn():
             return ERR_CANCELLED
-        with self._lock:
-            base_url, api_key, ca_file = self._base_url, self._api_key, self._ca_file
         try:
+            generation, dev_id, base_url, api_key, ca_file = self._connection_snapshot()
             self._json_request("POST", "/printer/print/start", base_url, api_key, ca_file, {"filename": filename})
             if update_fn:
-                update_fn(6, 100, "Print started")
+                update_fn(6, 100, "Print queued")
             return SUCCESS
         except Exception as error:
-            self._report_error(self._generation, base_url, self._dev_id, str(error), failed=False)
+            self._report_error(generation if "generation" in locals() else self._generation, base_url if "base_url" in locals() else "", dev_id if "dev_id" in locals() else "", str(error), failed=False)
             return ERR_UPLOAD
 
     def get_camera_stream_mode(self):
@@ -264,14 +266,11 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         # Subscription mode is used because the host's pull callback returns
         # only bool; the normal local-message callback carries AMS data into
         # MachineObject and triggers the sidebar refresh.
-        with self._lock:
-            generation = self._generation
-            base_url, api_key, ca_file = self._base_url, self._api_key, self._ca_file
         try:
-            self._emit_status(generation, base_url, api_key, ca_file, dev_id)
+            generation, target, base_url, api_key, ca_file = self._connection_snapshot(dev_id)
+            threading.Thread(target=self._emit_status_async, args=(generation, base_url, api_key, ca_file, target), daemon=True).start()
             return True
         except Exception as error:
-            self._report_error(generation, base_url, dev_id, str(error), failed=False)
             return False
 
     def set_on_ssdp_msg_fn(self, callback):
@@ -318,14 +317,15 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         except Exception:
             pass
         if print_host:
-            parsed = urllib.parse.urlsplit(print_host)
-            if not parsed.port and params.port:
-                netloc = parsed.hostname or ""
-                if ":" in netloc and not netloc.startswith("["):
-                    netloc = "[" + netloc + "]"
-                netloc += ":" + params.port
-                print_host = urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
-            return _validate_base_url(print_host)
+            validated = _validate_base_url(print_host)
+            parsed = urllib.parse.urlsplit(validated)
+            if parsed.port is None and params.port:
+                host = parsed.hostname or ""
+                if ":" in host and not host.startswith("["):
+                    host = "[" + host + "]"
+                print_host = urllib.parse.urlunsplit((parsed.scheme, host + ":" + params.port, parsed.path, "", ""))
+                return _validate_base_url(print_host)
+            return validated
 
         scheme = "https" if params.use_ssl else "http"
         host = params.host
@@ -377,6 +377,22 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             raise RuntimeError(f"PrusaRaker connection failed: {error.reason}") from error
         return json.loads(payload.decode("utf-8")) if payload else {}
 
+    def _emit_version_async(self, generation, dev_id):
+        if self._is_current(generation, dev_id):
+            self._emit_version({}, generation, dev_id)
+
+    def _emit_status_async(self, generation, base_url, api_key, ca_file, dev_id):
+        try:
+            self._emit_status(generation, base_url, api_key, ca_file, dev_id)
+        except Exception as error:
+            self._report_error(generation, base_url, dev_id, str(error), failed=False)
+
+    def _run_script(self, generation, base_url, api_key, ca_file, dev_id, script):
+        try:
+            self._json_request("POST", "/printer/gcode/script", base_url, api_key, ca_file, {"script": script})
+        except Exception as error:
+            self._report_error(generation, base_url, dev_id, str(error), failed=False)
+
     def _emit_status(self, generation, base_url, api_key, ca_file, dev_id):
         response = self._json_request(
             "GET",
@@ -387,9 +403,13 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         )
         status = response.get("result", {}).get("status", {})
         payload = self._status_payload(status)
-        payload["ams"] = self._lane_payload(
-            self._json_request("GET", "/server/database/item?namespace=lane_data", base_url, api_key, ca_file)
-        )
+        try:
+            lane_response = self._json_request("GET", "/server/database/item?namespace=lane_data", base_url, api_key, ca_file)
+            payload["ams"] = self._lane_payload(lane_response)
+        except Exception:
+            # Status remains useful when a printer has no feeder or lane_data
+            # is temporarily unavailable; an empty AMS envelope clears stale trays.
+            payload["ams"] = {"ams": [], "ams_exist_bits": "0", "tray_exist_bits": "0"}
         self._emit_message({"print": payload}, dev_id, generation)
 
     def _status_payload(self, status):
@@ -478,7 +498,8 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
 
     def _emit_version(self, info, generation, dev_id):
         result = info.get("result", {}) if isinstance(info, dict) else {}
-        version = str(result.get("moonraker_version", "0.1.0"))
+        with self._lock:
+            version = str(result.get("moonraker_version", self._server_version))
         self._emit_message({"info": {"command": "get_version", "module": [{"name": "ota", "sw_ver": version}]}}, dev_id, generation)
 
     def _emit_connect(self, status, dev_id, message, generation):
@@ -510,30 +531,61 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         with self._lock:
             return self._is_current_locked(generation, dev_id)
 
+    def _active_print_host(self):
+        try:
+            preset = orca.host.preset_bundle().current_printer_preset()
+            return preset.config_value("print_host") or ""
+        except Exception:
+            return ""
+
+    def _connection_snapshot(self, expected_dev_id=None):
+        with self._lock:
+            generation = self._generation
+            dev_id = self._dev_id
+            base_url = self._base_url
+            api_key = self._api_key
+            ca_file = self._ca_file
+        if not base_url or not dev_id or (expected_dev_id and expected_dev_id != dev_id):
+            raise RuntimeError("PrusaRaker is not connected to the requested printer")
+        if not self._read_config().get("base_url"):
+            active = self._active_print_host()
+            if active and _validate_base_url(active) != base_url:
+                raise RuntimeError("the active printer preset changed; reconnect before printing")
+        return generation, dev_id, base_url, api_key, ca_file
+
     def _upload_print(self, params, update_fn, cancel_fn, start):
         source = getattr(params, "dst_file", "") if os.path.isfile(getattr(params, "dst_file", "")) else getattr(params, "filename", "")
         if not source or not os.path.isfile(source):
             return ERR_FILE_NOT_FOUND
+        if os.path.basename(source).lower() == "check_access_code.txt":
+            try:
+                self._connection_snapshot()
+                if update_fn:
+                    update_fn(6, 100, "Connection verified")
+                return SUCCESS
+            except Exception:
+                return CONNECT_FAILED
         if cancel_fn and cancel_fn():
             return ERR_CANCELLED
         temp_path = None
         try:
+            generation, dev_id, base_url, api_key, ca_file = self._connection_snapshot()
             source, name, temp_path = _prepare_upload(source, params)
+            if not self._is_current(generation, dev_id):
+                return CONNECT_FAILED
             if update_fn:
                 update_fn(0, 0, "Preparing...")
                 update_fn(1, 0, "Uploading G-code...")
-            with self._lock:
-                base_url, api_key, ca_file = self._base_url, self._api_key, self._ca_file
-            self._upload_multipart(source, name, start, cancel_fn, base_url, api_key, ca_file)
+            response = self._upload_multipart(source, name, start, cancel_fn, base_url, api_key, ca_file)
             if update_fn:
-                update_fn(6, 100, "Print started" if start else "File uploaded")
+                update_fn(6, 100, "Print queued" if start else "File uploaded")
             return SUCCESS
         except UploadCancelled:
             return ERR_CANCELLED
         except (OSError, zipfile.BadZipFile, ValueError):
             return ERR_FILE_NOT_FOUND
         except Exception as error:
-            self._report_error(self._generation, self._base_url, self._dev_id, str(error), failed=False)
+            self._report_error(generation if "generation" in locals() else self._generation, base_url if "base_url" in locals() else "", dev_id if "dev_id" in locals() else "", str(error), failed=False)
             return ERR_UPLOAD
         finally:
             if temp_path:
@@ -557,7 +609,8 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n".encode()
             for key, value in fields
         )
-        filename = _safe_upload_name(name, ".gcode") or "print.gcode"
+        extension = ".bgcode" if str(name).lower().endswith(".bgcode") else ".gcode"
+        filename = _safe_upload_name(name, extension) or ("print" + extension)
         file_header = (
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
             "Content-Type: application/octet-stream\r\n\r\n"
@@ -583,6 +636,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             body = response.read()
             if response.status < 200 or response.status >= 300:
                 raise RuntimeError(f"HTTP {response.status}: {body[:200].decode(errors='replace')}")
+            return json.loads(body.decode("utf-8")) if body else {}
         finally:
             connection.close()
 
@@ -593,6 +647,13 @@ def _validate_base_url(value):
         raise ValueError("print_host must be an absolute HTTP(S) URL")
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError("print_host must not contain credentials, query, or fragment")
+    try:
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("print_host has an invalid host or port") from error
+    if not hostname or any(char.isspace() for char in hostname) or (port is not None and not 1 <= port <= 65535):
+        raise ValueError("print_host has an invalid host or port")
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", ""))
 
 
@@ -607,25 +668,40 @@ def _safe_upload_name(value, extension):
     return (name or "print") + extension
 
 
+def _safe_remote_name(value):
+    name = os.path.basename(str(value or "")).replace("\\", "_")
+    name = re.sub(r'[\x00-\x1f\x7f"#;*/]', "_", name).lstrip(". ")[:245]
+    return name or ""
+
+
 def _prepare_upload(source, params):
     if not source.lower().endswith(".3mf"):
         project = getattr(params, "project_name", "") or os.path.basename(source)
         extension = ".bgcode" if source.lower().endswith(".bgcode") else ".gcode"
         return source, _safe_upload_name(project, extension), None
 
-    with zipfile.ZipFile(source) as archive:
-        plate_index = getattr(params, "plate_index", 0)
-        preferred = f"Metadata/plate_{plate_index}.gcode"
-        candidates = [name for name in archive.namelist() if re.fullmatch(r"Metadata/plate_\d+\.gcode", name)]
-        entry = preferred if preferred in archive.namelist() else candidates[0] if len(candidates) == 1 else None
-        if not entry:
-            raise ValueError(f"no unique G-code plate {plate_index} in {source}")
-        with tempfile.NamedTemporaryFile(prefix="prusaraker-", suffix=".gcode", delete=False) as target:
-            with archive.open(entry) as input_file:
-                shutil.copyfileobj(input_file, target)
-            temp_path = target.name
-    project = getattr(params, "project_name", "") or os.path.basename(source)
-    return temp_path, _safe_upload_name(project, ".gcode"), temp_path
+    temp_path = None
+    try:
+        with zipfile.ZipFile(source) as archive:
+            plate_index = getattr(params, "plate_index", 0)
+            preferred = f"Metadata/plate_{plate_index}.gcode"
+            candidates = [name for name in archive.namelist() if re.fullmatch(r"Metadata/plate_\d+\.gcode", name)]
+            entry = preferred if preferred in archive.namelist() else candidates[0] if len(candidates) == 1 else None
+            if not entry:
+                raise ValueError(f"no unique G-code plate {plate_index} in {source}")
+            with tempfile.NamedTemporaryFile(prefix="prusaraker-", suffix=".gcode", delete=False) as target:
+                temp_path = target.name
+                with archive.open(entry) as input_file:
+                    shutil.copyfileobj(input_file, target)
+        project = getattr(params, "project_name", "") or os.path.basename(source)
+        return temp_path, _safe_upload_name(project, ".gcode"), temp_path
+    except Exception:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+        raise
 
 
 def _normalize_color(value):
@@ -644,5 +720,12 @@ class PrusaRakerPlugin(orca.base):
     def register_capabilities(self):
         # The local deployment uses the server on localhost. The permission is
         # host-scoped, so this avoids granting arbitrary network access.
-        orca.request_permissions(network=["http://127.0.0.1", "http://localhost"], threading=True, fs_read=["/tmp/*"])
+        orca.request_permissions(
+            network=["http://127.0.0.1", "http://localhost"],
+            threading=True,
+            fs_read=["/tmp/*"],
+            fs_readwrite=["/tmp/*"],
+            fs_create=["/tmp"],
+            fs_delete=["/tmp"],
+        )
         orca.register_capability(PrusaRakerAgent)
