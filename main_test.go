@@ -55,10 +55,13 @@ func TestSDCardPrintFilename(t *testing.T) {
 	if _, ok := sdcardPrintFilename(`SDCARD_PRINT_FILE FILENAME="../benchy.gcode"`); ok {
 		t.Fatal("accepted a non-root filename")
 	}
+	if _, ok := sdcardPrintFilename(`SDCARD_PRINT_FILEFILENAME="benchy.gcode"`); ok {
+		t.Fatal("accepted a command without a separator")
+	}
 }
 
 func TestStrictFilenameRejectsNonRootPaths(t *testing.T) {
-	for _, name := range []string{"/", "usb/benchy.gcode", `usb\\benchy.gcode`, ".benchy.gcode"} {
+	for _, name := range []string{"/", "usb/benchy.gcode", `usb\\benchy.gcode`, ".benchy.gcode", "part*.gcode", "part\t.gcode"} {
 		if _, err := strictFilename(name); err == nil {
 			t.Errorf("strictFilename(%q) accepted", name)
 		}

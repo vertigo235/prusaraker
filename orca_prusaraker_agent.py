@@ -61,6 +61,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
     def __init__(self):
         super().__init__()
         self._lock = threading.RLock()
+        self._dispatch_lock = threading.Lock()
         self._stop = threading.Event()
         self._poller = None
         self._generation = 0
@@ -124,17 +125,18 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         return SUCCESS
 
     def _stop_connection(self):
-        with self._lock:
-            self._generation += 1
-            stop = self._stop
-            poller = self._poller
-            self._poller = None
-            self._base_url = ""
-            self._api_key = ""
-            self._ca_file = ""
-            self._server_version = "0.1.0"
-            self._ready_generation = None
-            self._dev_id = ""
+        with self._dispatch_lock:
+            with self._lock:
+                self._generation += 1
+                stop = self._stop
+                poller = self._poller
+                self._poller = None
+                self._base_url = ""
+                self._api_key = ""
+                self._ca_file = ""
+                self._server_version = "0.1.0"
+                self._ready_generation = None
+                self._dev_id = ""
         stop.set()
         if poller and poller is not threading.current_thread():
             poller.join(timeout=2)
@@ -567,17 +569,23 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             api_key = self._api_key
             ca_file = self._ca_file
             ready_generation = self._ready_generation
-        if not expected_dev_id or not base_url or not dev_id or expected_dev_id != dev_id:
+        if not expected_dev_id or not base_url or not dev_id or _normalize_dev_id(expected_dev_id) != _normalize_dev_id(dev_id):
             raise RuntimeError("PrusaRaker is not connected to the requested printer")
         if ready_generation != generation:
             raise RuntimeError("PrusaRaker has not completed its readiness probe")
 
+        configured = self._read_config().get("base_url") or ""
         active, active_port = self._active_print_endpoint()
+        if configured and _endpoint_key(configured) != _endpoint_key(base_url):
+            raise RuntimeError("the configured printer endpoint changed; reconnect before printing")
         if active:
             if _endpoint_key(active, active_port) != _endpoint_key(base_url):
                 raise RuntimeError("the active printer preset changed; reconnect before printing")
-        elif not self._read_config().get("base_url"):
+        elif not configured:
             raise RuntimeError("the active printer preset is unavailable")
+        with self._lock:
+            if not self._is_current_locked(generation, dev_id) or self._ready_generation != generation:
+                raise RuntimeError("PrusaRaker connection changed during target validation")
         return generation, dev_id, base_url, api_key, ca_file
 
     def _upload_print(self, params, update_fn, cancel_fn, start):
@@ -665,9 +673,10 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
                     connection.send(chunk)
                     if guard_fn and not guard_fn():
                         raise StaleConnection()
-            if guard_fn and not guard_fn():
-                raise StaleConnection()
-            connection.send(suffix)
+            with self._dispatch_lock:
+                if guard_fn and not guard_fn():
+                    raise StaleConnection()
+                connection.send(suffix)
             response = connection.getresponse()
             body = response.read()
             if response.status < 200 or response.status >= 300:
@@ -675,6 +684,19 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             return json.loads(body.decode("utf-8")) if body else {}
         finally:
             connection.close()
+
+
+def _normalize_dev_id(value):
+    raw = str(value or "")
+    parsed = urllib.parse.urlsplit("//" + raw)
+    host = parsed.hostname or raw
+    try:
+        port = parsed.port
+    except ValueError:
+        return raw.lower()
+    if port is None:
+        return host.lower()
+    return f"{host.lower()}:{port}"
 
 
 def _endpoint_key(value, extra_port=""):
