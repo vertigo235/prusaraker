@@ -46,6 +46,7 @@ class AgentHelpersTest(unittest.TestCase):
     def test_safe_remote_name_requires_usb_root_file(self):
         self.assertEqual(self.agent_module._safe_remote_name("usb/benchy.gcode"), "benchy.gcode")
         self.assertEqual(self.agent_module._safe_remote_name("usb/nested/benchy.gcode"), "")
+        self.assertEqual(self.agent_module._safe_remote_name("usb/.benchy.gcode"), "")
         self.assertEqual(self.agent_module._safe_remote_name(""), "")
 
     def test_normalize_color(self):

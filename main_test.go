@@ -52,8 +52,8 @@ func TestSDCardPrintFilename(t *testing.T) {
 	if got, ok := sdcardPrintFilename(`SDCARD_PRINT_FILE FILENAME="benchy.gcode"`); !ok || got != "benchy.gcode" {
 		t.Fatalf("sdcardPrintFilename() = %q, %v", got, ok)
 	}
-	if got, ok := sdcardPrintFilename(`SDCARD_PRINT_FILE FILENAME="../benchy.gcode"`); !ok || got != "benchy.gcode" {
-		t.Fatalf("sdcardPrintFilename() sanitized path = %q, %v", got, ok)
+	if _, ok := sdcardPrintFilename(`SDCARD_PRINT_FILE FILENAME="../benchy.gcode"`); ok {
+		t.Fatal("accepted a non-root filename")
 	}
 }
 

@@ -91,7 +91,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
     def connect_printer(self, params):
         self._stop_connection()
         base_url = self._resolve_base_url(params)
-        if not base_url or not params.dev_id:
+        if not base_url or not params.dev_id or _endpoint_dev_id(base_url) != params.dev_id:
             return CONNECT_FAILED
 
         with self._lock:
@@ -315,19 +315,22 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             return _validate_base_url(configured)
 
         print_host = ""
+        preset_port = ""
         try:
             preset = orca.host.preset_bundle().current_printer_preset()
             print_host = preset.config_value("print_host") or ""
+            preset_port = preset.config_value("printhost_port") or ""
         except Exception:
             pass
         if print_host:
             validated = _validate_base_url(print_host)
             parsed = urllib.parse.urlsplit(validated)
-            if parsed.port is None and params.port:
+            effective_port = preset_port or params.port
+            if effective_port:
                 host = parsed.hostname or ""
                 if ":" in host and not host.startswith("["):
                     host = "[" + host + "]"
-                print_host = urllib.parse.urlunsplit((parsed.scheme, host + ":" + params.port, parsed.path, "", ""))
+                print_host = urllib.parse.urlunsplit((parsed.scheme, host + ":" + str(effective_port), parsed.path, "", ""))
                 return _validate_base_url(print_host)
             return validated
 
@@ -545,12 +548,12 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         with self._lock:
             return self._is_current_locked(generation, dev_id)
 
-    def _active_print_host(self):
+    def _active_print_endpoint(self):
         try:
             preset = orca.host.preset_bundle().current_printer_preset()
-            return preset.config_value("print_host") or ""
+            return (preset.config_value("print_host") or "", preset.config_value("printhost_port") or "")
         except Exception:
-            return ""
+            return "", ""
 
     def _connection_snapshot(self, expected_dev_id=None):
         with self._lock:
@@ -565,23 +568,9 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         if ready_generation != generation:
             raise RuntimeError("PrusaRaker has not completed its readiness probe")
 
-        active = self._active_print_host()
+        active, active_port = self._active_print_endpoint()
         if active:
-            active_url = _validate_base_url(active)
-            active_parts = urllib.parse.urlsplit(active_url)
-            base_parts = urllib.parse.urlsplit(base_url)
-            if active_parts.port is None and base_parts.port is not None:
-                host = active_parts.hostname or ""
-                if ":" in host and not host.startswith("["):
-                    host = "[" + host + "]"
-                active_url = urllib.parse.urlunsplit((
-                    active_parts.scheme,
-                    f"{host}:{base_parts.port}",
-                    active_parts.path,
-                    "",
-                    "",
-                ))
-            if _validate_base_url(active_url) != base_url:
+            if _endpoint_key(active, active_port) != _endpoint_key(base_url):
                 raise RuntimeError("the active printer preset changed; reconnect before printing")
         elif not self._read_config().get("base_url"):
             raise RuntimeError("the active printer preset is unavailable")
@@ -675,6 +664,23 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             connection.close()
 
 
+def _endpoint_key(value, extra_port=""):
+    validated = _validate_base_url(value)
+    parsed = urllib.parse.urlsplit(validated)
+    port = int(extra_port) if extra_port else (parsed.port or (443 if parsed.scheme == "https" else 80))
+    return parsed.scheme.lower(), (parsed.hostname or "").lower(), port, parsed.path.rstrip("/")
+
+
+def _endpoint_dev_id(value):
+    parsed = urllib.parse.urlsplit(_validate_base_url(value))
+    host = parsed.hostname or ""
+    if parsed.port is None:
+        return host
+    if ":" in host and not host.startswith("["):
+        host = "[" + host + "]"
+    return f"{host}:{parsed.port}"
+
+
 def _validate_base_url(value):
     parsed = urllib.parse.urlsplit(value)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -710,8 +716,9 @@ def _safe_remote_name(value):
         return ""
     if re.search(r'[\x00-\x1f\x7f"#;*]', raw):
         return ""
-    name = raw.lstrip(". ")
-    return name if name and len(name) <= 245 else ""
+    if raw[0] in ". ":
+        return ""
+    return raw if len(raw) <= 245 else ""
 
 
 def _prepare_upload(source, params):

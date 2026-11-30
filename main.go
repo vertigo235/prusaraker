@@ -249,16 +249,26 @@ func (m *module) upload(w http.ResponseWriter, r *http.Request) {
 			Path: pathOnPrinter, KeepBoth: true, DeleteSource: true,
 		})
 		if callErr != nil {
+			// The RPC can fail after Connect has detached the staged source. Keep
+			// it for the age-based reaper rather than deleting a possible retry.
+			removeSource = false
 			writeDeviceError(w, callErr)
 			return
 		}
 		removeSource = false
 		pathOnPrinter = nonEmpty(started.Path, pathOnPrinter)
-		writeJSON(w, http.StatusOK, map[string]any{
+		result := map[string]any{
 			"item":          map[string]any{"path": filepath.Base(pathOnPrinter)},
 			"print_started": false,
 			"print_queued":  true,
-		})
+		}
+		if started.TransferID != "" {
+			result["transfer_id"] = started.TransferID
+		}
+		if started.CommandID != "" {
+			result["command_id"] = started.CommandID
+		}
+		writeJSON(w, http.StatusOK, result)
 		return
 	}
 
@@ -268,16 +278,23 @@ func (m *module) upload(w http.ResponseWriter, r *http.Request) {
 		Path: pathOnPrinter, KeepBoth: true, DeleteSource: true,
 	})
 	if callErr != nil {
+		// See the print branch: a timeout/refusal does not prove that no
+		// transfer was handed to Connect.
+		removeSource = false
 		writeDeviceError(w, callErr)
 		return
 	}
 	removeSource = false
 	pathOnPrinter = nonEmpty(sent.Path, pathOnPrinter)
-	writeJSON(w, http.StatusOK, map[string]any{
+	result := map[string]any{
 		"item":          map[string]any{"path": filepath.Base(pathOnPrinter)},
 		"print_started": false,
 		"print_queued":  false,
-	})
+	}
+	if sent.TransferID != "" {
+		result["transfer_id"] = sent.TransferID
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (m *module) gcodeScript(w http.ResponseWriter, r *http.Request) {
@@ -357,7 +374,7 @@ func sdcardPrintFilename(script string) (string, bool) {
 	if len(quoted) < 2 || quoted[0] != '"' || quoted[len(quoted)-1] != '"' || strings.Contains(quoted[1:len(quoted)-1], "\"") {
 		return "", false
 	}
-	filename, err := safeFilename(quoted[1 : len(quoted)-1])
+	filename, err := strictFilename(quoted[1 : len(quoted)-1])
 	return filename, err == nil
 }
 
@@ -371,7 +388,7 @@ func (m *module) startPrint(w http.ResponseWriter, r *http.Request) {
 		}})
 		return
 	}
-	filename, err := safeFilename(body.Filename)
+	filename, err := strictFilename(body.Filename)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{
 			"code": -32602, "message": err.Error(),
@@ -722,6 +739,14 @@ func safeFilename(name string) (string, error) {
 		return "", errors.New("file name is invalid")
 	}
 	return name, nil
+}
+
+func strictFilename(name string) (string, error) {
+	normalized := strings.ReplaceAll(name, "\\", "/")
+	if normalized == "" || normalized != filepath.Base(normalized) || normalized == "." || normalized == ".." || strings.ContainsAny(normalized, "\x00\r\n") {
+		return "", errors.New("file name must be a plain USB-root filename")
+	}
+	return normalized, nil
 }
 
 func truthy(value string) bool {
