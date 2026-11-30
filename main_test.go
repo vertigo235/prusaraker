@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/prusa3d/prusa-connect/sdk/deviceapi"
@@ -58,10 +59,13 @@ func TestSDCardPrintFilename(t *testing.T) {
 	if _, ok := sdcardPrintFilename(`SDCARD_PRINT_FILEFILENAME="benchy.gcode"`); ok {
 		t.Fatal("accepted a command without a separator")
 	}
+	if _, ok := sdcardPrintFilename("SDCARD_PRINT_FILE \nFILENAME=\"benchy.gcode\""); ok {
+		t.Fatal("accepted a multiline command")
+	}
 }
 
 func TestStrictFilenameRejectsNonRootPaths(t *testing.T) {
-	for _, name := range []string{"/", "usb/benchy.gcode", `usb\\benchy.gcode`, ".benchy.gcode", "part*.gcode", "part\t.gcode"} {
+	for _, name := range []string{"/", "usb/benchy.gcode", `usb\\benchy.gcode`, ".benchy.gcode", "part*.gcode", "part\t.gcode", strings.Repeat("a", 246)} {
 		if _, err := strictFilename(name); err == nil {
 			t.Errorf("strictFilename(%q) accepted", name)
 		}

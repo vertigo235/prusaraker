@@ -96,28 +96,29 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
     def connect_printer(self, params):
         self._stop_connection()
         base_url = self._resolve_base_url(params)
-        if not base_url or not params.dev_id or _endpoint_dev_id(base_url) != params.dev_id:
+        if not base_url or not params.dev_id or _normalize_dev_id(_endpoint_dev_id(base_url)) != _normalize_dev_id(params.dev_id):
             return CONNECT_FAILED
 
-        with self._lock:
-            self._generation += 1
-            generation = self._generation
-            stop = threading.Event()
-            self._stop = stop
-            self._base_url = base_url
-            self._api_key = params.password or ""
-            self._ca_file = params.ca_file or ""
-            self._server_version = "0.1.0"
-            self._ready_generation = None
-            self._dev_id = params.dev_id
-            self._selected_machine = params.dev_id
-            self._poller = threading.Thread(
-                target=self._run_connection,
-                args=(generation, stop, base_url, self._api_key, self._ca_file, params.dev_id),
-                name="prusaraker-agent",
-                daemon=True,
-            )
-            self._poller.start()
+        with self._dispatch_lock:
+            with self._lock:
+                self._generation += 1
+                generation = self._generation
+                stop = threading.Event()
+                self._stop = stop
+                self._base_url = base_url
+                self._api_key = params.password or ""
+                self._ca_file = params.ca_file or ""
+                self._server_version = "0.1.0"
+                self._ready_generation = None
+                self._dev_id = params.dev_id
+                self._selected_machine = params.dev_id
+                self._poller = threading.Thread(
+                    target=self._run_connection,
+                    args=(generation, stop, base_url, self._api_key, self._ca_file, params.dev_id),
+                    name="prusaraker-agent",
+                    daemon=True,
+                )
+                self._poller.start()
         return SUCCESS
 
     def disconnect_printer(self):
@@ -257,8 +258,9 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         if cancel_fn and cancel_fn():
             return ERR_CANCELLED
         try:
-            generation, dev_id, base_url, api_key, ca_file = self._connection_snapshot(getattr(params, "dev_id", "") or None)
-            self._json_request("POST", "/printer/print/start", base_url, api_key, ca_file, {"filename": filename})
+            with self._dispatch_lock:
+                generation, dev_id, base_url, api_key, ca_file = self._connection_snapshot(getattr(params, "dev_id", "") or None)
+                self._json_request("POST", "/printer/print/start", base_url, api_key, ca_file, {"filename": filename})
             if update_fn:
                 update_fn(6, 100, "Print queued")
             return SUCCESS
@@ -409,10 +411,11 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
 
     def _run_script(self, generation, base_url, api_key, ca_file, dev_id, script):
         try:
-            current_generation, target, current_base, current_key, current_ca = self._connection_snapshot(dev_id)
-            if current_generation != generation:
-                return
-            self._json_request("POST", "/printer/gcode/script", current_base, current_key, current_ca, {"script": script})
+            with self._dispatch_lock:
+                current_generation, target, current_base, current_key, current_ca = self._connection_snapshot(dev_id)
+                if current_generation != generation:
+                    return
+                self._json_request("POST", "/printer/gcode/script", current_base, current_key, current_ca, {"script": script})
         except Exception as error:
             self._report_error(generation, base_url, dev_id, str(error), failed=False)
 
@@ -739,7 +742,8 @@ def _safe_upload_name(value, extension):
         if name.lower().endswith(suffix):
             name = name[: -len(suffix)]
             break
-    name = name.lstrip(". ")[:245]
+    name = name.lstrip(". ")
+    name = name[: max(1, 245 - len(extension))]
     return (name or "print") + extension
 
 
@@ -755,7 +759,7 @@ def _safe_remote_name(value):
         return ""
     if raw[0] in ". ":
         return ""
-    return raw if len(raw) <= 245 else ""
+    return raw if len(raw.encode("utf-8")) <= 245 else ""
 
 
 def _prepare_upload(source, params):

@@ -374,7 +374,7 @@ func sdcardPrintFilename(script string) (string, bool) {
 		return "", false
 	}
 	rawRest := script[len(command):]
-	if rawRest == "" || (rawRest[0] != ' ' && rawRest[0] != '\t') {
+	if rawRest == "" || strings.ContainsAny(rawRest, "\r\n") || (rawRest[0] != ' ' && rawRest[0] != '\t') {
 		return "", false
 	}
 	rest := strings.TrimSpace(rawRest)
@@ -755,7 +755,7 @@ func safeFilename(name string) (string, error) {
 
 func strictFilename(name string) (string, error) {
 	normalized := strings.ReplaceAll(name, "\\", "/")
-	if normalized == "" || strings.Contains(normalized, "/") || normalized == "." || normalized == ".." || normalized[0] == '.' || normalized[0] == ' ' || strings.IndexFunc(normalized, func(r rune) bool {
+	if normalized == "" || len([]byte(normalized)) > 245 || strings.Contains(normalized, "/") || normalized == "." || normalized == ".." || normalized[0] == '.' || normalized[0] == ' ' || strings.IndexFunc(normalized, func(r rune) bool {
 		return r < 0x20 || r == 0x7f || strings.ContainsRune("\"#;*", r)
 	}) >= 0 {
 		return "", errors.New("file name must be a plain USB-root filename")
