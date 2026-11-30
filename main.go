@@ -129,6 +129,7 @@ func (m *module) routes() http.Handler {
 	mux.HandleFunc("GET /{printer}/server/files/directory", with(m.fileDirectory))
 	mux.HandleFunc("POST /{printer}/server/files/upload", with(m.upload))
 	mux.HandleFunc("POST /{printer}/printer/print/start", with(m.startPrint))
+	mux.HandleFunc("POST /{printer}/printer/gcode/script", with(m.gcodeScript))
 	mux.HandleFunc("GET /{printer}/printer/objects/list", with(m.objectList))
 	mux.HandleFunc("GET /{printer}/printer/objects/query", with(m.objectQuery))
 	mux.HandleFunc("GET /{printer}/server/database/item", with(m.databaseItem))
@@ -249,8 +250,8 @@ func (m *module) upload(w http.ResponseWriter, r *http.Request) {
 		pathOnPrinter = nonEmpty(started.Path, pathOnPrinter)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"item":          map[string]any{"path": filepath.Base(pathOnPrinter)},
-			"print_started": true,
-			"print_queued":  false,
+			"print_started": false,
+			"print_queued":  true,
 		})
 		return
 	}
@@ -271,6 +272,53 @@ func (m *module) upload(w http.ResponseWriter, r *http.Request) {
 		"print_started": false,
 		"print_queued":  false,
 	})
+}
+
+func (m *module) gcodeScript(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Script string `json:"script"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil || strings.TrimSpace(body.Script) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{
+			"code": -32602, "message": "invalid g-code script",
+		}})
+		return
+	}
+
+	script := strings.TrimSpace(body.Script)
+	verb := "core.command.send_gcode"
+	args := map[string]string{"gcode": script}
+	switch strings.ToUpper(script) {
+	case "PAUSE":
+		verb = "core.command.pause_print"
+		args = nil
+	case "RESUME":
+		verb = "core.command.resume_print"
+		args = nil
+	case "CANCEL_PRINT", "STOP":
+		verb = "core.command.stop_print"
+		args = nil
+	}
+
+	d, err := m.device(r)
+	if err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	result, err := m.devices.Command(r.Context(), deviceapi.CommandParams{
+		Principal: routesapi.PrincipalOf(r), ID: d.ID, Verb: verb, Args: args,
+	})
+	if err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	if !result.OK {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+			"code": -1, "message": nonEmpty(result.MachineReason, "printer refused the command"),
+		}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{}})
 }
 
 func (m *module) startPrint(w http.ResponseWriter, r *http.Request) {
@@ -326,6 +374,12 @@ func (m *module) readUpload(r *http.Request) (uploadFile, error) {
 
 	multipartReader := multipart.NewReader(reader, params["boundary"])
 	var out uploadFile
+	handedOff := false
+	defer func() {
+		if !handedOff && out.source != "" {
+			_ = os.Remove(filepath.Join(m.dataDir(), "print", out.source))
+		}
+	}()
 	for {
 		part, nextErr := multipartReader.NextPart()
 		if errors.Is(nextErr, io.EOF) {
@@ -387,6 +441,7 @@ func (m *module) readUpload(r *http.Request) (uploadFile, error) {
 	if out.source == "" {
 		return uploadFile{}, errors.New("upload contains no file")
 	}
+	handedOff = true
 	return out, nil
 }
 

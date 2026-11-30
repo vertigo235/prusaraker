@@ -9,8 +9,12 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def load_agent():
+    class PrinterAgentBase:
+        def __init__(self):
+            self.base_initialized = True
+
     printer_agent = types.SimpleNamespace(
-        PrinterAgentBase=object,
+        PrinterAgentBase=PrinterAgentBase,
         AgentInfo=lambda *values: values,
         FilamentSyncMode=types.SimpleNamespace(Pull=1, Subscription=2),
         CameraStreamMode=types.SimpleNamespace(None_=0),
@@ -35,6 +39,10 @@ class AgentHelpersTest(unittest.TestCase):
     def setUpClass(cls):
         cls.agent_module = load_agent()
 
+    def test_agent_calls_bound_base_constructor(self):
+        agent = self.agent_module.PrusaRakerAgent()
+        self.assertTrue(agent.base_initialized)
+
     def test_normalize_color(self):
         self.assertEqual(self.agent_module._normalize_color("#112233"), "112233FF")
         self.assertEqual(self.agent_module._normalize_color("0x11223344"), "11223344")
@@ -55,6 +63,12 @@ class AgentHelpersTest(unittest.TestCase):
         self.assertEqual(payload["mc_percent"], 25)
         self.assertEqual(payload["gcode_file"], "benchy.gcode")
         self.assertEqual(payload["nozzle_temper"], 210)
+
+    def test_lane_payload_is_ams_parser_shape(self):
+        agent = object.__new__(self.agent_module.PrusaRakerAgent)
+        payload = agent._lane_payload({"result": {"value": {"lane0": {"lane": "0", "material": "PLA", "color": "#112233"}}}})
+        self.assertEqual(payload["ams"][0]["tray"][0]["tray_type"], "PLA")
+        self.assertEqual(payload["tray_exist_bits"], "1")
 
 
 if __name__ == "__main__":

@@ -48,6 +48,15 @@
         "responses": {"200": {"description": "Print start result."}}
       }
     },
+    "/{printer}/printer/gcode/script": {
+      "post": {
+        "operationId": "gcode-script",
+        "summary": "Run a printer command",
+        "description": "Runs a bounded G-code script or the PAUSE, RESUME, and CANCEL_PRINT commands.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object"}}}},
+        "responses": {"200": {"description": "Command result."}}
+      }
+    },
     "/{printer}/printer/objects/list": {
       "get": {
         "operationId": "object-list",
