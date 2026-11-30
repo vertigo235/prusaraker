@@ -28,13 +28,35 @@ make release
 The release directory is `dist/` and currently targets Linux amd64. It
 contains the Prusa Connect module and the optional `prusaraker-proxy` fallback.
 
+### Orca filament IDs
+
+`lane_data` can carry an explicit `filament_id` for each lane, so OrcaSlicer's
+filament sync uses the configured preset instead of falling back to its generic
+type mapping. Set the module's `filament_ids` setting in Prusa Connect
+(Extensions → prusaraker, or in the module's `config:` block):
+
+```yaml
+config:
+  filament_ids:
+    PLA: OFkR8E2c
+    PETG: PINDX008
+```
+
+Keys are Connect material names, normalized to lowercase for matching. Values
+are OrcaSlicer filament IDs, kept exactly as written. `lane_data` reports each
+mapped material as `{"lane": "...", "material": "...", "filament_id": "..."}`.
+Unmapped materials keep the existing behavior and fall back to OrcaSlicer's
+generic mapping. Choose the value from the OrcaSlicer preset whose
+`filament_id` you want selected (for example `OFkR8E2c` for Prusament PETG, or
+`PINDX008` if that is the ID of your installed PETG preset).
+
 ## Install
 
 Install the release with the Prusa Connect binary while the server is stopped
 (or through the module-install API):
 
 ```sh
-prusa-connect module add github.com/vertigo235/prusaraker@0.1.0 \
+prusa-connect module add github.com/vertigo235/prusaraker@0.2.1 \
   -from /apps/prusaraker/dist -approve
 ```
 

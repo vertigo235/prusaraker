@@ -1,7 +1,7 @@
 .PHONY: test build build-proxy release clean
 
 GO ?= go
-VERSION ?= 0.1.0
+VERSION ?= 0.2.1
 
 # Build the platform used by the local Linux deployment.
 release:

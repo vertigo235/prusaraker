@@ -31,17 +31,22 @@ import (
 
 const (
 	name    = "prusaraker"
-	release = extension.Version("0.1.0")
+	release = extension.Version("0.2.1")
 )
 
 //go:embed openapi.json
 var openAPI []byte
 
+type Settings struct {
+	FilamentIDs map[string]string `json:"filament_ids"`
+}
+
 type module struct {
 	devices *deviceapi.Client
 
-	mu   sync.RWMutex
-	data string
+	mu            sync.RWMutex
+	data          string
+	filamentIDMap map[string]string
 }
 
 func main() {
@@ -95,19 +100,24 @@ func (m *module) methods() wirerpc.Methods {
 		wirerpc.MethodShutdown: func(context.Context, wirerpc.Call) (any, error) {
 			return nil, nil
 		},
-		wirerpc.MethodConfigure: wirerpc.ConfigureGranted(func(_ context.Context, _ struct{}, grants wirerpc.Grants) error {
+		wirerpc.MethodConfigure: wirerpc.ConfigureGranted[Settings](func(_ context.Context, held Settings, grants wirerpc.Grants) error {
 			if grants.Data == "" {
 				return errors.New("prusaraker needs a data directory for uploaded files")
 			}
+			filamentIDMap, err := normalizeFilamentIDs(held.FilamentIDs)
+			if err != nil {
+				return fmt.Errorf("filament_ids: %w", err)
+			}
 			printDir := filepath.Join(grants.Data, "print")
-			if err := os.MkdirAll(printDir, 0o750); err != nil {
+			if err := os.MkdirAll(uploadDir(printDir), 0o750); err != nil {
 				return fmt.Errorf("make print directory: %w", err)
 			}
-			if err := sweepUploads(printDir, 24*time.Hour); err != nil {
+			if err := sweepUploads(uploadDir(printDir), 24*time.Hour); err != nil {
 				return fmt.Errorf("clean staged uploads: %w", err)
 			}
 			m.mu.Lock()
 			m.data = grants.Data
+			m.filamentIDMap = filamentIDMap
 			m.mu.Unlock()
 			return nil
 		}),
@@ -198,7 +208,7 @@ func (m *module) objectQuery(w http.ResponseWriter, r *http.Request) {
 		writeDeviceError(w, err)
 		return
 	}
-	status := objectStatus(d, r.URL.Query())
+	status := objectStatus(d, r.URL.Query(), m.filamentIDs())
 	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{"status": status}})
 }
 
@@ -215,12 +225,12 @@ func (m *module) databaseItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{
-		"namespace": "lane_data", "value": laneData(d),
+		"namespace": "lane_data", "value": laneData(d, m.filamentIDs()),
 	}})
 }
 
 func (m *module) upload(w http.ResponseWriter, r *http.Request) {
-	_ = sweepUploads(filepath.Join(m.dataDir(), "print"), 24*time.Hour)
+	_ = sweepUploads(uploadDir(filepath.Join(m.dataDir(), "print")), 24*time.Hour)
 	d, err := m.device(r)
 	if err != nil {
 		writeDeviceError(w, err)
@@ -469,7 +479,7 @@ func (m *module) readUpload(r *http.Request) (uploadFile, error) {
 				part.Close()
 				return uploadFile{}, nameErr
 			}
-			file, createErr := os.CreateTemp(filepath.Join(m.dataDir(), "print"), ".upload-*")
+			file, createErr := os.CreateTemp(uploadDir(filepath.Join(m.dataDir(), "print")), ".upload-*")
 			if createErr != nil {
 				part.Close()
 				return uploadFile{}, fmt.Errorf("create upload: %w", createErr)
@@ -486,7 +496,9 @@ func (m *module) readUpload(r *http.Request) (uploadFile, error) {
 				return uploadFile{}, fmt.Errorf("close upload: %w", closeErr)
 			}
 			out.name = filename
-			out.source = filepath.Base(file.Name())
+			// Prusa Connect's UI recognizes this path as a temporary source and
+			// falls back to the thumbnail read from the printer after the transfer.
+			out.source = filepath.ToSlash(filepath.Join(".pcl-incoming", filepath.Base(file.Name())))
 		case "root":
 			value, readErr := io.ReadAll(io.LimitReader(part, 4096))
 			part.Close()
@@ -538,6 +550,10 @@ func (m *module) uploadReader(r *http.Request) (io.Reader, func() error, error) 
 	return file, file.Close, nil
 }
 
+func uploadDir(printDir string) string {
+	return filepath.Join(printDir, ".pcl-incoming")
+}
+
 func sweepUploads(dir string, maxAge time.Duration) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -567,11 +583,11 @@ func (m *module) dataDir() string {
 	return m.data
 }
 
-func laneData(d deviceapi.Device) map[string]any {
+func laneData(d deviceapi.Device, filamentIDMap map[string]string) map[string]any {
 	lanes := laneList(d)
 	out := make(map[string]any, len(lanes))
 	for _, lane := range lanes {
-		out["lane"+strconv.Itoa(lane.index)] = lane.value()
+		out["lane"+strconv.Itoa(lane.index)] = lane.value(filamentIDMap)
 	}
 	return out
 }
@@ -581,7 +597,7 @@ type lane struct {
 	tool  *connectorapi.Tool
 }
 
-func (l lane) value() map[string]any {
+func (l lane) value(filamentIDMap map[string]string) map[string]any {
 	material := ""
 	color := ""
 	if l.tool != nil && l.tool.Material != nil {
@@ -594,6 +610,11 @@ func (l lane) value() map[string]any {
 		color = l.tool.Reported.ColorRGBA
 	}
 	out := map[string]any{"lane": strconv.Itoa(l.index), "material": material}
+	if material != "" {
+		if filamentID, ok := filamentIDMap[strings.ToLower(strings.TrimSpace(material))]; ok && filamentID != "" {
+			out["filament_id"] = filamentID
+		}
+	}
 	if color != "" {
 		out["color"] = color
 	}
@@ -608,6 +629,35 @@ func (l lane) value() map[string]any {
 		}
 	}
 	return out
+}
+
+func normalizeFilamentIDs(raw map[string]string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(raw))
+	for key, value := range raw {
+		material := strings.TrimSpace(key)
+		filamentID := strings.TrimSpace(value)
+		if material == "" {
+			return nil, errors.New("material names cannot be empty")
+		}
+		if filamentID == "" {
+			return nil, fmt.Errorf("%s: filament ID is required", material)
+		}
+		normalized := strings.ToLower(material)
+		if previous, ok := out[normalized]; ok && previous != filamentID {
+			return nil, fmt.Errorf("%s has conflicting filament IDs", material)
+		}
+		out[normalized] = filamentID
+	}
+	return out, nil
+}
+
+func (m *module) filamentIDs() map[string]string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.filamentIDMap
 }
 
 func laneList(d deviceapi.Device) []lane {
@@ -631,7 +681,7 @@ func laneList(d deviceapi.Device) []lane {
 	return out
 }
 
-func objectStatus(d deviceapi.Device, query map[string][]string) map[string]any {
+func objectStatus(d deviceapi.Device, query map[string][]string, filamentIDMap map[string]string) map[string]any {
 	state := printState(d)
 	if len(query) == 0 {
 		query = map[string][]string{"print_stats": nil, "virtual_sdcard": nil, "extruder": nil, "heater_bed": nil}
@@ -678,7 +728,7 @@ func objectStatus(d deviceapi.Device, query map[string][]string) map[string]any 
 			colors := make([]string, len(lanes))
 			gateStatus := make([]int, len(lanes))
 			for i, lane := range lanes {
-				value := lane.value()
+				value := lane.value(filamentIDMap)
 				materials[i], _ = value["material"].(string)
 				colors[i], _ = value["color"].(string)
 				if materials[i] != "" {
