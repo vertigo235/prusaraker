@@ -1,0 +1,7 @@
+{
+  "upstream": "http://prusa-connect:8080",
+  "listeners": [
+    {"address": ":8091", "printer_id": "PRINTER_ID_1"},
+    {"address": ":8092", "printer_id": "PRINTER_ID_2"}
+  ]
+}

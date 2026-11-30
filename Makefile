@@ -8,12 +8,12 @@ release:
 	@rm -rf dist
 	@mkdir -p dist
 	@cp module.yaml openapi.json orca_prusaraker_agent.py dist/
-	GOOS=linux GOARCH=amd64 $(GO) build -trimpath -o dist/prusaraker_linux_amd64 .
-	GOOS=linux GOARCH=amd64 $(GO) build -trimpath -o dist/prusaraker-proxy_linux_amd64 ./cmd/prusaraker-proxy
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -o dist/prusaraker_linux_amd64 .
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -o dist/prusaraker-proxy_linux_amd64 ./cmd/prusaraker-proxy
 
 build:
 	@mkdir -p dist
-	$(GO) build -trimpath -o dist/prusaraker_$$(go env GOOS)_$$(go env GOARCH) .
+	CGO_ENABLED=0 $(GO) build -trimpath -o dist/prusaraker_$$(go env GOOS)_$$(go env GOARCH) .
 
 build-proxy:
 	@mkdir -p dist
@@ -25,3 +25,6 @@ test:
 
 clean:
 	rm -rf dist
+
+docker-proxy: release
+	docker build -f proxy.Dockerfile -t prusaraker-proxy:local .

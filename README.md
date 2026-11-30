@@ -78,24 +78,30 @@ only `host:port`. Run the companion proxy with one listener per printer:
 
 ```json
 {
-  "upstream": "http://127.0.0.1:8090",
+  "upstream": "http://prusa-connect:8080",
   "listeners": [
     {"address": ":8091", "printer_id": "PRINTER_ID"}
   ]
 }
 ```
 
-Save this as `/apps/prusa-connect-local/prusaraker-proxy.json` and run:
+In the Docker deployment, use `prusaraker-proxy.example.json` and the compose
+sidecar. It publishes the same process on one loopback host port per printer
+and rewrites the Moonraker path to the selected printer. Run `make docker-proxy`
+to build the image or `make build-proxy` for a native binary. Copy the example
+to `prusaraker-proxy.local.json`, replace the placeholder printer IDs, and start
+the sidecar from the deployment workspace:
 
 ```sh
-/apps/prusaraker/dist/prusaraker-proxy_linux_amd64 \
-  -config /apps/prusa-connect-local/prusaraker-proxy.json
+docker compose -f docker-compose.yml -f prusaraker-proxy.yml up -d --build prusaraker-proxy
 ```
 
 Configure OrcaSlicer with `http://SERVER:8091` and the same Prusa Connect API
 key. Add another listener and port for each additional printer. The proxy
 forwards the `X-Api-Key` unchanged, so Prusa Connect remains responsible for
-authentication and authorization.
+authentication and authorization. For direct native execution, use
+`dist/prusaraker-proxy_linux_amd64 -config prusaraker-proxy.local.json` from
+the same host as the server, with upstream set to the server's address.
 
 ## OrcaSlicer
 
