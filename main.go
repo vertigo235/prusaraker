@@ -1,0 +1,645 @@
+// Command prusaraker exposes each Prusa Connect printer as a small Moonraker
+// endpoint, so an unmodified OrcaSlicer can upload prints and read AMS lanes.
+package main
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/prusa3d/prusa-connect/sdk/connectorapi"
+	"github.com/prusa3d/prusa-connect/sdk/deviceapi"
+	"github.com/prusa3d/prusa-connect/sdk/extension"
+	"github.com/prusa3d/prusa-connect/sdk/routesapi"
+	"github.com/prusa3d/prusa-connect/sdk/wire"
+	"github.com/prusa3d/prusa-connect/sdk/wirerpc"
+)
+
+const (
+	name    = "prusaraker"
+	release = extension.Version("0.1.0")
+)
+
+//go:embed openapi.json
+var openAPI []byte
+
+type module struct {
+	devices *deviceapi.Client
+
+	mu   sync.RWMutex
+	data string
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", name, err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	line, err := (wire.Handshake{
+		Protocol: wire.ProtocolMajor,
+		MinMinor: wire.MinMinor,
+		MaxMinor: wire.MaxMinor,
+		Address:  wire.StdioAddress,
+	}).Line()
+	if err != nil {
+		return fmt.Errorf("render handshake: %w", err)
+	}
+	if _, err = os.Stdout.WriteString(line); err != nil {
+		return fmt.Errorf("write handshake: %w", err)
+	}
+
+	serves := wirerpc.Methods{}
+	conn, err := wirerpc.NewConn(stdio{}, wirerpc.Options{Role: wirerpc.RoleChild, Methods: serves})
+	if err != nil {
+		return fmt.Errorf("build session: %w", err)
+	}
+
+	m := &module{devices: deviceapi.NewClient(conn)}
+	maps.Copy(serves, m.methods())
+	fmt.Fprintf(os.Stderr, "%s %s is serving on stdio as pid %d\n", name, release, os.Getpid())
+
+	if err = conn.Serve(ctx); err != nil {
+		return fmt.Errorf("serve: %w", err)
+	}
+	return nil
+}
+
+func (m *module) methods() wirerpc.Methods {
+	return wirerpc.Methods{
+		wirerpc.MethodInfo: func(context.Context, wirerpc.Call) (any, error) {
+			return routesapi.Describe(wirerpc.Info{
+				Name: name, Version: release, Contract: wirerpc.Contract,
+				Serves: []wirerpc.Method{wirerpc.MethodConfigure},
+			}, openAPI)
+		},
+		wirerpc.MethodShutdown: func(context.Context, wirerpc.Call) (any, error) {
+			return nil, nil
+		},
+		wirerpc.MethodConfigure: wirerpc.ConfigureGranted(func(_ context.Context, _ struct{}, grants wirerpc.Grants) error {
+			if grants.Data == "" {
+				return errors.New("prusaraker needs a data directory for uploaded files")
+			}
+			if err := os.MkdirAll(filepath.Join(grants.Data, "print"), 0o750); err != nil {
+				return fmt.Errorf("make print directory: %w", err)
+			}
+			m.mu.Lock()
+			m.data = grants.Data
+			m.mu.Unlock()
+			return nil
+		}),
+		routesapi.MethodServe: routesapi.Serve(m.routes()),
+	}
+}
+
+func (m *module) routes() http.Handler {
+	mux := http.NewServeMux()
+	with := func(fn http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if routesapi.PrincipalOf(r) == "" {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{
+					"code": -1, "message": "an API credential is required",
+				}})
+				return
+			}
+			fn(w, r)
+		}
+	}
+
+	mux.HandleFunc("GET /{printer}/server/info", with(m.serverInfo))
+	mux.HandleFunc("GET /{printer}/server/files/roots", with(m.fileRoots))
+	mux.HandleFunc("GET /{printer}/server/files/directory", with(m.fileDirectory))
+	mux.HandleFunc("POST /{printer}/server/files/upload", with(m.upload))
+	mux.HandleFunc("POST /{printer}/printer/print/start", with(m.startPrint))
+	mux.HandleFunc("GET /{printer}/printer/objects/list", with(m.objectList))
+	mux.HandleFunc("GET /{printer}/printer/objects/query", with(m.objectQuery))
+	mux.HandleFunc("GET /{printer}/server/database/item", with(m.databaseItem))
+	return mux
+}
+
+func (m *module) device(r *http.Request) (deviceapi.Device, error) {
+	return m.devices.Get(r.Context(), deviceapi.GetParams{
+		Principal: routesapi.PrincipalOf(r),
+		ID:        r.PathValue("printer"),
+	})
+}
+
+func (m *module) serverInfo(w http.ResponseWriter, r *http.Request) {
+	d, err := m.device(r)
+	if err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{
+		"klippy_state":      moonrakerState(d),
+		"machine_name":      d.Name,
+		"hostname":          d.Name,
+		"moonraker_version": string(release),
+	}})
+}
+
+func (m *module) fileRoots(w http.ResponseWriter, r *http.Request) {
+	if _, err := m.device(r); err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": []map[string]any{{
+		"name": "gcodes", "permissions": "rw",
+	}}})
+}
+
+func (m *module) fileDirectory(w http.ResponseWriter, r *http.Request) {
+	if _, err := m.device(r); err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{
+		"files": []any{}, "disk_usage": map[string]any{"free": int64(1 << 40)},
+	}})
+}
+
+func (m *module) objectList(w http.ResponseWriter, r *http.Request) {
+	if _, err := m.device(r); err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{
+		"objects": []string{"print_stats", "virtual_sdcard", "extruder", "heater_bed", "fan", "toolhead", "display_status", "mmu"},
+	}})
+}
+
+func (m *module) objectQuery(w http.ResponseWriter, r *http.Request) {
+	d, err := m.device(r)
+	if err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	status := objectStatus(d, r.URL.Query())
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{"status": status}})
+}
+
+func (m *module) databaseItem(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("namespace") != "lane_data" {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{
+			"code": -32601, "message": "only lane_data is implemented",
+		}})
+		return
+	}
+	d, err := m.device(r)
+	if err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{
+		"namespace": "lane_data", "value": laneData(d),
+	}})
+}
+
+func (m *module) upload(w http.ResponseWriter, r *http.Request) {
+	d, err := m.device(r)
+	if err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+
+	upload, err := m.readUpload(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{
+			"code": -32602, "message": err.Error(),
+		}})
+		return
+	}
+	removeSource := true
+	defer func() {
+		if removeSource {
+			_ = os.Remove(filepath.Join(m.dataDir(), "print", upload.source))
+		}
+	}()
+
+	pathOnPrinter := "usb/" + upload.name
+	if upload.print {
+		started, callErr := m.devices.Print(r.Context(), deviceapi.PrintParams{
+			Principal: routesapi.PrincipalOf(r), ID: d.ID,
+			Storage: deviceapi.ModuleDataStorage, Source: upload.source,
+			Path: pathOnPrinter, KeepBoth: true, DeleteSource: true,
+		})
+		if callErr != nil {
+			writeDeviceError(w, callErr)
+			return
+		}
+		removeSource = false
+		pathOnPrinter = nonEmpty(started.Path, pathOnPrinter)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"item":          map[string]any{"path": filepath.Base(pathOnPrinter)},
+			"print_started": true,
+			"print_queued":  false,
+		})
+		return
+	}
+
+	sent, callErr := m.devices.Send(r.Context(), deviceapi.SendParams{
+		Principal: routesapi.PrincipalOf(r), ID: d.ID,
+		Storage: deviceapi.ModuleDataStorage, Source: upload.source,
+		Path: pathOnPrinter, KeepBoth: true, DeleteSource: true,
+	})
+	if callErr != nil {
+		writeDeviceError(w, callErr)
+		return
+	}
+	removeSource = false
+	pathOnPrinter = nonEmpty(sent.Path, pathOnPrinter)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"item":          map[string]any{"path": filepath.Base(pathOnPrinter)},
+		"print_started": false,
+		"print_queued":  false,
+	})
+}
+
+func (m *module) startPrint(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Filename string `json:"filename"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{
+			"code": -32602, "message": "invalid JSON body",
+		}})
+		return
+	}
+	filename, err := safeFilename(body.Filename)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{
+			"code": -32602, "message": err.Error(),
+		}})
+		return
+	}
+	d, err := m.device(r)
+	if err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	if _, err = m.devices.Print(r.Context(), deviceapi.PrintParams{
+		Principal: routesapi.PrincipalOf(r), ID: d.ID, Path: "usb/" + filename,
+	}); err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{}})
+}
+
+type uploadFile struct {
+	name   string
+	source string
+	print  bool
+}
+
+func (m *module) readUpload(r *http.Request) (uploadFile, error) {
+	reader, closeReader, err := m.uploadReader(r)
+	if err != nil {
+		return uploadFile{}, err
+	}
+	if closeReader != nil {
+		defer closeReader()
+	}
+
+	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
+		return uploadFile{}, errors.New("upload is not multipart/form-data")
+	}
+
+	multipartReader := multipart.NewReader(reader, params["boundary"])
+	var out uploadFile
+	for {
+		part, nextErr := multipartReader.NextPart()
+		if errors.Is(nextErr, io.EOF) {
+			break
+		}
+		if nextErr != nil {
+			return uploadFile{}, fmt.Errorf("read multipart upload: %w", nextErr)
+		}
+
+		switch part.FormName() {
+		case "file":
+			if out.source != "" {
+				part.Close()
+				return uploadFile{}, errors.New("upload contains two files")
+			}
+			filename, nameErr := safeFilename(part.FileName())
+			if nameErr != nil {
+				part.Close()
+				return uploadFile{}, nameErr
+			}
+			file, createErr := os.CreateTemp(filepath.Join(m.dataDir(), "print"), ".upload-*")
+			if createErr != nil {
+				part.Close()
+				return uploadFile{}, fmt.Errorf("create upload: %w", createErr)
+			}
+			_, copyErr := io.Copy(file, part)
+			closeErr := file.Close()
+			part.Close()
+			if copyErr != nil {
+				_ = os.Remove(file.Name())
+				return uploadFile{}, fmt.Errorf("save upload: %w", copyErr)
+			}
+			if closeErr != nil {
+				_ = os.Remove(file.Name())
+				return uploadFile{}, fmt.Errorf("close upload: %w", closeErr)
+			}
+			out.name = filename
+			out.source = filepath.Base(file.Name())
+		case "root":
+			value, readErr := io.ReadAll(io.LimitReader(part, 4096))
+			part.Close()
+			if readErr != nil {
+				return uploadFile{}, readErr
+			}
+			if root := strings.TrimSpace(string(value)); root != "" && root != "gcodes" {
+				return uploadFile{}, errors.New("only the gcodes root is supported")
+			}
+		case "print":
+			value, readErr := io.ReadAll(io.LimitReader(part, 4096))
+			part.Close()
+			if readErr != nil {
+				return uploadFile{}, readErr
+			}
+			out.print = truthy(string(value))
+		default:
+			part.Close()
+		}
+	}
+	if out.source == "" {
+		return uploadFile{}, errors.New("upload contains no file")
+	}
+	return out, nil
+}
+
+func (m *module) uploadReader(r *http.Request) (io.Reader, func() error, error) {
+	bodyFile := routesapi.BodyFileOf(r)
+	if bodyFile == "" {
+		return r.Body, nil, nil
+	}
+	if !filepath.IsLocal(filepath.FromSlash(bodyFile)) {
+		return nil, nil, errors.New("staged upload path is invalid")
+	}
+	file, err := os.Open(filepath.Join(m.dataDir(), filepath.FromSlash(bodyFile)))
+	if err != nil {
+		return nil, nil, fmt.Errorf("open staged upload: %w", err)
+	}
+	return file, file.Close, nil
+}
+
+func (m *module) dataDir() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.data
+}
+
+func laneData(d deviceapi.Device) map[string]any {
+	lanes := laneList(d)
+	out := make(map[string]any, len(lanes))
+	for _, lane := range lanes {
+		out["lane"+strconv.Itoa(lane.index)] = lane.value()
+	}
+	return out
+}
+
+type lane struct {
+	index int
+	tool  *connectorapi.Tool
+}
+
+func (l lane) value() map[string]any {
+	material := ""
+	color := ""
+	if l.tool != nil && l.tool.Material != nil {
+		material = *l.tool.Material
+	}
+	if material == "" && l.tool != nil && l.tool.Reported != nil {
+		material = l.tool.Reported.Type
+	}
+	if l.tool != nil && l.tool.Reported != nil {
+		color = l.tool.Reported.ColorRGBA
+	}
+	out := map[string]any{"lane": strconv.Itoa(l.index), "material": material}
+	if color != "" {
+		out["color"] = color
+	}
+	if l.tool != nil && l.tool.Reported != nil {
+		for key, value := range l.tool.Reported.Properties {
+			switch key {
+			case "min_print_temperature":
+				out["nozzle_temp"] = int(value)
+			case "min_bed_temperature":
+				out["bed_temp"] = int(value)
+			}
+		}
+	}
+	return out
+}
+
+func laneList(d deviceapi.Device) []lane {
+	tree := connectorapi.ReadTools(d.State)
+	var tools []*connectorapi.Tool
+	for _, head := range tree.Heads() {
+		if slots := tree.Slots(head); len(slots) > 0 {
+			for _, slot := range slots {
+				tools = append(tools, tree.Tool(slot))
+			}
+			continue
+		}
+		if tool := tree.Tool(head); tool != nil && tool.Material != nil {
+			tools = append(tools, tool)
+		}
+	}
+	out := make([]lane, len(tools))
+	for i, tool := range tools {
+		out[i] = lane{index: i, tool: tool}
+	}
+	return out
+}
+
+func objectStatus(d deviceapi.Device, query map[string][]string) map[string]any {
+	state := printState(d)
+	if len(query) == 0 {
+		query = map[string][]string{"print_stats": nil, "virtual_sdcard": nil, "extruder": nil, "heater_bed": nil}
+	}
+	status := map[string]any{}
+	for object := range query {
+		switch object {
+		case "print_stats":
+			stats := map[string]any{"state": state}
+			if path, ok := textAt(d.State, "/job/path"); ok {
+				stats["filename"] = filepath.Base(path)
+			}
+			if progress, ok := numberAt(d.State, "/job/progress"); ok {
+				stats["total_duration"] = progress
+			}
+			status[object] = stats
+		case "virtual_sdcard":
+			progress, _ := numberAt(d.State, "/job/progress")
+			status[object] = map[string]any{"progress": progress / 100, "is_active": state == "printing" || state == "paused"}
+		case "extruder":
+			entry := map[string]any{}
+			if value, ok := numberAt(d.State, "/tools/0/nozzle_temp"); ok {
+				entry["temperature"] = value
+			}
+			if value, ok := numberAt(d.State, "/tools/0/nozzle_target_temp"); ok {
+				entry["target"] = value
+			}
+			status[object] = entry
+		case "heater_bed":
+			entry := map[string]any{}
+			if value, ok := numberAt(d.State, "/temperature/bed"); ok {
+				entry["temperature"] = value
+			}
+			if value, ok := numberAt(d.State, "/temperature/bed_target"); ok {
+				entry["target"] = value
+			}
+			status[object] = entry
+		case "display_status":
+			progress, _ := numberAt(d.State, "/job/progress")
+			status[object] = map[string]any{"progress": progress / 100}
+		case "mmu":
+			lanes := laneList(d)
+			materials := make([]string, len(lanes))
+			colors := make([]string, len(lanes))
+			gateStatus := make([]int, len(lanes))
+			for i, lane := range lanes {
+				value := lane.value()
+				materials[i], _ = value["material"].(string)
+				colors[i], _ = value["color"].(string)
+				if materials[i] != "" {
+					gateStatus[i] = 1
+				}
+			}
+			status[object] = map[string]any{"num_gates": len(lanes), "gate_status": gateStatus, "gate_material": materials, "gate_color": colors}
+		}
+	}
+	return status
+}
+
+func moonrakerState(d deviceapi.Device) string {
+	if !d.Connected {
+		return "disconnected"
+	}
+	switch strings.ToUpper(stateValue(d)) {
+	case "PRINTING":
+		return "ready"
+	case "PAUSED":
+		return "ready"
+	case "ERROR", "ATTENTION":
+		return "error"
+	case "STARTUP":
+		return "startup"
+	case "SHUTDOWN":
+		return "shutdown"
+	default:
+		return "ready"
+	}
+}
+
+func printState(d deviceapi.Device) string {
+	switch strings.ToUpper(stateValue(d)) {
+	case "PRINTING":
+		return "printing"
+	case "PAUSED":
+		return "paused"
+	case "FINISHED", "COMPLETE":
+		return "complete"
+	case "ERROR", "ATTENTION":
+		return "error"
+	default:
+		return "standby"
+	}
+}
+
+func stateValue(d deviceapi.Device) string {
+	if value, ok := textAt(d.State, "/job/state"); ok {
+		return value
+	}
+	if value, ok := textAt(d.State, "/state"); ok {
+		return value
+	}
+	return ""
+}
+
+func textAt(state map[string]json.RawMessage, key string) (string, bool) {
+	var value string
+	raw, ok := state[key]
+	if !ok || json.Unmarshal(raw, &value) != nil {
+		return "", false
+	}
+	return value, true
+}
+
+func numberAt(state map[string]json.RawMessage, key string) (float64, bool) {
+	var value float64
+	raw, ok := state[key]
+	if !ok || json.Unmarshal(raw, &value) != nil {
+		return 0, false
+	}
+	return value, true
+}
+
+func safeFilename(name string) (string, error) {
+	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "\x00\r\n") {
+		return "", errors.New("file name is invalid")
+	}
+	return name, nil
+}
+
+func truthy(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func nonEmpty(value, fallback string) string {
+	if value != "" {
+		return value
+	}
+	return fallback
+}
+
+func writeDeviceError(w http.ResponseWriter, err error) {
+	status := http.StatusServiceUnavailable
+	if errors.Is(err, deviceapi.ErrNoDevice) || errors.Is(err, deviceapi.ErrNoFile) {
+		status = http.StatusNotFound
+	}
+	writeJSON(w, status, map[string]any{"error": map[string]any{
+		"code": -1, "message": err.Error(),
+	}})
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+type stdio struct{}
+
+func (stdio) Read(p []byte) (int, error)  { return os.Stdin.Read(p) }
+func (stdio) Write(p []byte) (int, error) { return os.Stdout.Write(p) }
+func (stdio) Close() error                { return os.Stdin.Close() }
