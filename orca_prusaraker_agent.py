@@ -257,6 +257,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             return ERR_FILE_NOT_FOUND
         if cancel_fn and cancel_fn():
             return ERR_CANCELLED
+        request_started = False
         try:
             initial_generation, _initial_dev_id, _initial_base, _initial_key, _initial_ca = self._connection_snapshot(getattr(params, "dev_id", "") or None)
             with self._dispatch_lock:
@@ -264,11 +265,16 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
                 cancelled = bool(cancel_fn and cancel_fn())
                 if generation != initial_generation or cancelled:
                     return ERR_CANCELLED if cancelled else CONNECT_FAILED
+                request_started = True
                 self._json_request("POST", "/printer/print/start", base_url, api_key, ca_file, {"filename": filename})
             if update_fn:
                 update_fn(6, 100, "Print queued")
             return SUCCESS
         except Exception as error:
+            if cancel_fn and cancel_fn():
+                return ERR_CANCELLED
+            if not request_started:
+                return CONNECT_FAILED
             self._report_error(generation if "generation" in locals() else self._generation, base_url if "base_url" in locals() else "", dev_id if "dev_id" in locals() else "", str(error), failed=False)
             return ERR_UPLOAD
 
@@ -748,7 +754,7 @@ def _safe_upload_name(value, extension):
         if name.lower().endswith(suffix):
             name = name[: -len(suffix)]
             break
-    name = name.lstrip(". ")
+    name = name.strip(". ")
     max_bytes = 245 - len(extension.encode("utf-8"))
     while name and len((name + extension).encode("utf-8")) > 245:
         name = name[:-1]
@@ -766,7 +772,7 @@ def _safe_remote_name(value):
         return ""
     if re.search(r'[\x00-\x1f\x7f"#;*]', raw):
         return ""
-    if raw[0] in ". ":
+    if raw[0] in ". " or raw != raw.strip():
         return ""
     return raw if len(raw.encode("utf-8")) <= 245 else ""
 
