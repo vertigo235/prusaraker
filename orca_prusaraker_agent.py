@@ -258,8 +258,12 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         if cancel_fn and cancel_fn():
             return ERR_CANCELLED
         try:
+            initial_generation, _initial_dev_id, _initial_base, _initial_key, _initial_ca = self._connection_snapshot(getattr(params, "dev_id", "") or None)
             with self._dispatch_lock:
                 generation, dev_id, base_url, api_key, ca_file = self._connection_snapshot(getattr(params, "dev_id", "") or None)
+                cancelled = bool(cancel_fn and cancel_fn())
+                if generation != initial_generation or cancelled:
+                    return ERR_CANCELLED if cancelled else CONNECT_FAILED
                 self._json_request("POST", "/printer/print/start", base_url, api_key, ca_file, {"filename": filename})
             if update_fn:
                 update_fn(6, 100, "Print queued")
@@ -677,7 +681,9 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
                     if guard_fn and not guard_fn():
                         raise StaleConnection()
             with self._dispatch_lock:
-                if guard_fn and not guard_fn():
+                if (cancel_fn and cancel_fn()) or (guard_fn and not guard_fn()):
+                    if cancel_fn and cancel_fn():
+                        raise UploadCancelled()
                     raise StaleConnection()
                 connection.send(suffix)
             response = connection.getresponse()
@@ -743,7 +749,10 @@ def _safe_upload_name(value, extension):
             name = name[: -len(suffix)]
             break
     name = name.lstrip(". ")
-    name = name[: max(1, 245 - len(extension))]
+    max_bytes = 245 - len(extension.encode("utf-8"))
+    while name and len((name + extension).encode("utf-8")) > 245:
+        name = name[:-1]
+    name = name[:max_bytes]
     return (name or "print") + extension
 
 

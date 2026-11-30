@@ -747,7 +747,9 @@ func numberAt(state map[string]json.RawMessage, key string) (float64, bool) {
 
 func safeFilename(name string) (string, error) {
 	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "\x00\r\n") {
+	if name == "" || name == "." || name == ".." || name[0] == '.' || name[0] == ' ' || len([]byte(name)) > 245 || strings.IndexFunc(name, func(r rune) bool {
+		return r < 0x20 || r == 0x7f || strings.ContainsRune("\"#;*", r)
+	}) >= 0 {
 		return "", errors.New("file name is invalid")
 	}
 	return name, nil
