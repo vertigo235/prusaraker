@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prusa3d/prusa-connect/sdk/deviceapi"
+	"github.com/prusa3d/prusa-connect/sdk/event"
 	"github.com/prusa3d/prusa-connect/sdk/routesapi"
 )
 
@@ -55,6 +61,93 @@ func TestLaneDataExposesOneHeadWithoutAFeeder(t *testing.T) {
 	}
 	if got["lane0"].(map[string]any)["filament_id"] != "OFkR8E2c" {
 		t.Fatalf("lane0 filament_id = %#v", got["lane0"])
+	}
+}
+
+func TestM24ScriptRecognizesAttachedComments(t *testing.T) {
+	for _, script := range []string{"M24", "M24 ; resume", "M24;resume", "M24S0", "M24.1"} {
+		if !isM24Script(script) {
+			t.Fatalf("isM24Script(%q) = false", script)
+		}
+	}
+	for _, script := range []string{"M240", "M23"} {
+		if isM24Script(script) {
+			t.Fatalf("isM24Script(%q) = true", script)
+		}
+	}
+}
+
+func TestPrinterGateReservations(t *testing.T) {
+	gate := &printerGate{finished: make(map[string]struct{})}
+	generation, ok := gate.reconcileIdleAndReserve(0)
+	if !ok {
+		t.Fatal("first reservation was rejected")
+	}
+	if _, ok := gate.reconcileIdleAndReserve(0); ok {
+		t.Fatal("second reservation was accepted")
+	}
+	if !gate.beginDispatch(generation) {
+		t.Fatal("dispatch reservation was rejected")
+	}
+	if _, ok := gate.unresolvedGeneration(); ok {
+		t.Fatal("in-flight dispatch was recoverable")
+	}
+	gate.finishDispatch(generation)
+	if _, ok := gate.unresolvedGeneration(); !ok {
+		t.Fatal("completed ambiguous dispatch was not recoverable")
+	}
+	if !gate.clearUnresolvedStart(generation, gate.revisionNow()) {
+		t.Fatal("matching recovery was rejected")
+	}
+	if gate.clearUnresolvedStart(generation, gate.revisionNow()) {
+		t.Fatal("stale recovery cleared a newer state")
+	}
+}
+
+func TestCoverageLossInvalidatesChecksDuringDispatch(t *testing.T) {
+	tracker := newEventTracker(nil)
+	tracker.setCoverage(true)
+	coverageID, err := tracker.waitCoverage(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, ok := tracker.beginDispatch(coverageID)
+	if !ok {
+		t.Fatal("dispatch did not acquire coverage")
+	}
+	held := true
+	defer func() {
+		if held {
+			release()
+		}
+	}()
+	lost := make(chan struct{})
+	go func() {
+		tracker.setCoverage(false)
+		close(lost)
+	}()
+	select {
+	case <-lost:
+	case <-time.After(time.Second):
+		t.Fatal("coverage loss waited for dispatch to finish")
+	}
+	if tracker.coverageCurrent(coverageID) {
+		t.Fatal("old dispatch epoch survived coverage loss")
+	}
+	restored := make(chan struct{})
+	go func() {
+		tracker.setCoverage(true)
+		close(restored)
+	}()
+	release()
+	held = false
+	select {
+	case <-restored:
+	case <-time.After(time.Second):
+		t.Fatal("coverage restoration did not complete")
+	}
+	if !tracker.coverageCurrent(0) || tracker.coverageCurrent(coverageID) {
+		t.Fatal("restoration reused the invalidated epoch")
 	}
 }
 
@@ -108,6 +201,161 @@ func TestLaneDataLeavesUnmappedMaterialsAlone(t *testing.T) {
 	got := laneData(d, map[string]string{"pla": "OFkR8E2c"})
 	if _, ok := got["lane0"].(map[string]any)["filament_id"]; ok {
 		t.Fatalf("unexpected filament_id = %#v", got["lane0"])
+	}
+}
+
+func TestSameDestinationMatchesPrinterLongAndShortNames(t *testing.T) {
+	file := deviceapi.File{
+		Path:        "usb/MODEL~1.BGC",
+		Name:        "MODEL~1.BGC",
+		DisplayName: "model.gcode",
+	}
+	if !sameDestination(file, "usb/model.gcode") {
+		t.Fatal("did not match the printer's long name")
+	}
+	if sameDestination(file, "usb/other.gcode") {
+		t.Fatal("matched a different destination")
+	}
+	if match, ambiguous := destinationMatch(file, "usb/MODEL~1.BGC"); match || !ambiguous {
+		t.Fatalf("short-name collision = match %v, ambiguous %v", match, ambiguous)
+	}
+}
+
+func TestEnqueueRejectsByteLimit(t *testing.T) {
+	m := &module{queues: map[string]*printerQueue{"p": {running: true}}}
+	if _, err := m.enqueueUpload(context.Background(), uploadJob{deviceID: "p", size: maxQueuedBytes + 1}); !errors.Is(err, errQueueFull) {
+		t.Fatalf("enqueue error = %v", err)
+	}
+}
+
+func TestEventTrackerReconcilesFastTransferAndPrintEvents(t *testing.T) {
+	tracker := newEventTracker(nil)
+	tracker.setCoverage(true)
+	coverageID, err := tracker.waitCoverage(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	transfer, err := tracker.registerTransfer(coverageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker.apply(testEvent(event.TypeDeviceTransferStarted, event.TransferStarted{
+		TransferID: "transfer-1", Source: ".pcl-incoming/.upload-1", Destination: "usb/part.gcode", BytesTotal: 4,
+	}))
+	transfer.bind("transfer-1")
+	tracker.apply(testEvent(event.TypeDeviceTransferSettled, event.TransferSettled{TransferID: "transfer-1", State: event.TransferDone}))
+	select {
+	case result := <-transfer.result:
+		if result.state != event.TransferDone {
+			t.Fatalf("transfer result = %#v", result)
+		}
+	default:
+		t.Fatal("transfer settlement was not delivered")
+	}
+	late, err := tracker.registerTransfer(coverageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker.apply(testEvent(event.TypeDeviceTransferSettled, event.TransferSettled{TransferID: "wrong", State: event.TransferDone}))
+	late.bind("transfer-2")
+	select {
+	case result := <-late.result:
+		t.Fatalf("wrong transfer delivered: %#v", result)
+	default:
+	}
+	tracker.apply(testEvent(event.TypeDeviceTransferSettled, event.TransferSettled{TransferID: "transfer-2", State: event.TransferDone}))
+	if result := <-late.result; result.state != event.TransferDone {
+		t.Fatalf("late transfer result = %#v", result)
+	}
+
+	start := tracker.registerPrintStart("command-1")
+	tracker.apply(testEvent(event.TypeDeviceJobStarted, event.JobStarted{CommandID: "command-1", JobID: "job-1", Path: "usb/part.gcode"}))
+	select {
+	case got := <-start.result:
+		if got.jobID != "job-1" || got.interrupted {
+			t.Fatalf("job ID = %#v", got)
+		}
+	default:
+		t.Fatal("job start was not delivered")
+	}
+	tracker.apply(testEvent(event.TypeDeviceJobSettled, event.JobSettled{JobID: "job-1", Outcome: event.JobFinished}))
+	settled := tracker.registerPrintSettlement("job-1")
+	if got := <-settled; got.outcome != event.JobFinished || got.interrupted {
+		t.Fatalf("job outcome = %#v", got)
+	}
+}
+
+func testEvent(typ string, data any) json.RawMessage {
+	body, _ := json.Marshal(data)
+	raw, _ := json.Marshal(event.Envelope{Subject: "device:p", Type: typ, Data: body})
+	return raw
+}
+
+func TestDiscardBlockedQueueRemovesHeadAndSource(t *testing.T) {
+	dir := t.TempDir()
+	source := ".pcl-incoming/.upload-head"
+	fullSource := filepath.Join(dir, "print", source)
+	if err := os.MkdirAll(filepath.Dir(fullSource), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullSource, []byte("head"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	queue := &printerQueue{
+		blocked: true,
+		jobs:    []*uploadJob{{id: "q-1", source: source, size: 4}},
+		bytes:   4,
+	}
+	m := &module{data: dir, queues: map[string]*printerQueue{"p": queue}}
+	if err := m.discardQueue("p", "q-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(queue.jobs) != 0 || queue.bytes != 0 || queue.blocked {
+		t.Fatalf("queue after discard = %#v", queue)
+	}
+	if _, err := os.Stat(fullSource); !os.IsNotExist(err) {
+		t.Fatalf("staged source still exists: %v", err)
+	}
+}
+
+func TestCurrentJobStartedRequiresTheSameDirectory(t *testing.T) {
+	startedAt := time.Now()
+	job := &deviceapi.Job{Path: "usb/sub/foo.gcode", Started: startedAt}
+	if currentJobStarted(job, "usb/foo.gcode", startedAt) {
+		t.Fatal("matched a job from another directory")
+	}
+	job.DisplayName = "foo.gcode"
+	if currentJobStarted(job, "usb/foo.gcode", startedAt) {
+		t.Fatal("matched a display name from another directory")
+	}
+	job.Path = "usb/FOO~1.GCO"
+	job.DisplayName = "foo.gcode"
+	if !currentJobStarted(job, "usb/foo.gcode", startedAt) {
+		t.Fatal("did not match the same-directory FAT alias")
+	}
+}
+
+func TestPrintSettlementRequiresFinishedOutcome(t *testing.T) {
+	if err := requireFinishedPrint("job-1", "finished"); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireFinishedPrint("job-1", "failed"); err == nil {
+		t.Fatal("accepted a failed print")
+	}
+	if err := requireFinishedPrint("job-1", ""); err == nil {
+		t.Fatal("accepted an unknown print outcome")
+	}
+}
+
+func TestLandedFileRequiresWritableMatchingSize(t *testing.T) {
+	if err := landedFile(deviceapi.File{Size: 10}, 10, "usb/part.gcode"); err != nil {
+		t.Fatal(err)
+	}
+	if err := landedFile(deviceapi.File{Size: 9}, 10, "usb/part.gcode"); err == nil {
+		t.Fatal("accepted a file with the wrong size")
+	}
+	if err := landedFile(deviceapi.File{Size: 10, ReadOnly: true}, 10, "usb/part.gcode"); err == nil {
+		t.Fatal("accepted a staged read-only file")
 	}
 }
 

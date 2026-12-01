@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "prusaraker",
-    "version": "0.2.1",
+    "version": "0.3.0",
     "description": "Moonraker-compatible routes for one Prusa Connect printer. Paths are relative to the module mount."
   },
   "paths": {
@@ -33,10 +33,45 @@
     "/{printer}/server/files/upload": {
       "post": {
         "operationId": "file-upload",
-        "summary": "Upload and optionally start a print",
-        "description": "Accepts Moonraker's multipart file upload with root and print fields.",
+        "summary": "Queue an upload and optionally start a print",
+        "description": "Accepts Moonraker's multipart file upload with root and print fields. The response acknowledges the module queue; the file is transferred later.",
         "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": {"type": "object"}}}},
-        "responses": {"200": {"description": "Upload result."}}
+        "responses": {"202": {"description": "Upload queued."}}
+      }
+    },
+    "/{printer}/server/files/queue": {
+      "get": {
+        "operationId": "file-queue-status",
+        "summary": "Read the upload queue",
+        "description": "Returns queued, processing, and failed uploads, blocked state, and recovery_required for an unresolved printer operation (even with an empty queue).",
+        "responses": {"200": {"description": "Queue status."}}
+      }
+    },
+    "/{printer}/server/files/queue/resume": {
+      "post": {
+        "operationId": "file-queue-resume",
+        "summary": "Resume a blocked upload queue",
+        "description": "Reconciles the blocked head using recorded transfer or command/printer/destination/job identity. Only pre-transfer destination conflicts should be resolved by manual deletion. After a failure, a transferred upload that has not started printing is discard-only: discard and re-upload rather than trusting a reused path. Unknown outcomes stay blocked.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["queue_id"], "properties": {"queue_id": {"type": "string", "minLength": 1}}}}}},
+        "responses": {"200": {"description": "Queue resumed."}, "409": {"description": "Not the blocked head, unsafe resume, or printer recovery required."}}
+      }
+    },
+    "/{printer}/server/files/queue/discard": {
+      "post": {
+        "operationId": "file-queue-discard",
+        "summary": "Discard a blocked queue job",
+        "description": "Drops the failed head and staged source, not its printer-side operation. An unresolved operation retains a printer fence and blocks the tail until explicit recovery, then resume. Discard is not cancellation.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["queue_id"], "properties": {"queue_id": {"type": "string", "minLength": 1}}}}}},
+        "responses": {"200": {"description": "Queue job discarded; inspect recovery_required before resuming."}, "409": {"description": "Not the blocked head."}}
+      }
+    },
+    "/{printer}/server/files/queue/recover": {
+      "post": {
+        "operationId": "file-queue-recover",
+        "summary": "Recover an unresolved printer operation",
+        "description": "Operator override after physically inspecting the printer. Requires two idle Jobs snapshots, unchanged activity/generation, and a completed unresolved dispatch. It cannot cancel a delayed command or recover an in-flight RPC. A discarded head's tail must still be resumed explicitly. Raw M24 also needs this override because it returns no command ID.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["confirm_idle"], "properties": {"confirm_idle": {"type": "boolean", "const": true}}}}}},
+        "responses": {"200": {"description": "Printer fence recovered; no command was resent."}, "409": {"description": "Printer active, state changed, or no completed unresolved dispatch."}}
       }
     },
     "/{printer}/printer/print/start": {

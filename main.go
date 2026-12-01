@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prusa3d/prusa-connect/sdk/accessapi"
 	"github.com/prusa3d/prusa-connect/sdk/connectorapi"
 	"github.com/prusa3d/prusa-connect/sdk/deviceapi"
 	"github.com/prusa3d/prusa-connect/sdk/extension"
@@ -31,7 +32,7 @@ import (
 
 const (
 	name    = "prusaraker"
-	release = extension.Version("0.2.1")
+	release = extension.Version("0.3.0")
 )
 
 //go:embed openapi.json
@@ -43,10 +44,20 @@ type Settings struct {
 
 type module struct {
 	devices *deviceapi.Client
+	access  *accessapi.Client
+	events  *eventTracker
+	ctx     context.Context
 
 	mu            sync.RWMutex
 	data          string
 	filamentIDMap map[string]string
+
+	queueMu     sync.Mutex
+	queues      map[string]*printerQueue
+	nextQueueID uint64
+
+	operationMu sync.Mutex
+	operations  map[string]*printerGate
 }
 
 func main() {
@@ -79,8 +90,16 @@ func run() error {
 		return fmt.Errorf("build session: %w", err)
 	}
 
-	m := &module{devices: deviceapi.NewClient(conn)}
+	m := &module{
+		devices: deviceapi.NewClient(conn),
+		access:  accessapi.NewClient(conn),
+		events:  newEventTracker(conn),
+		ctx:     ctx,
+	}
+	m.events.onJobState = m.setPrinterActive
+	m.events.onStreamLoss = m.markPrinterActivityUncertain
 	maps.Copy(serves, m.methods())
+	go m.events.run(ctx)
 	fmt.Fprintf(os.Stderr, "%s %s is serving on stdio as pid %d\n", name, release, os.Getpid())
 
 	if err = conn.Serve(ctx); err != nil {
@@ -143,6 +162,10 @@ func (m *module) routes() http.Handler {
 	mux.HandleFunc("GET /{printer}/server/files/roots", with(m.fileRoots))
 	mux.HandleFunc("GET /{printer}/server/files/directory", with(m.fileDirectory))
 	mux.HandleFunc("POST /{printer}/server/files/upload", with(m.upload))
+	mux.HandleFunc("GET /{printer}/server/files/queue", with(m.queueStatus))
+	mux.HandleFunc("POST /{printer}/server/files/queue/resume", with(m.resumeQueueRoute))
+	mux.HandleFunc("POST /{printer}/server/files/queue/discard", with(m.discardQueueRoute))
+	mux.HandleFunc("POST /{printer}/server/files/queue/recover", with(m.recoverDirectStartRoute))
 	mux.HandleFunc("POST /{printer}/printer/print/start", with(m.startPrint))
 	mux.HandleFunc("POST /{printer}/printer/gcode/script", with(m.gcodeScript))
 	mux.HandleFunc("GET /{printer}/printer/objects/list", with(m.objectList))
@@ -230,12 +253,20 @@ func (m *module) databaseItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *module) upload(w http.ResponseWriter, r *http.Request) {
-	_ = sweepUploads(uploadDir(filepath.Join(m.dataDir(), "print")), 24*time.Hour)
 	d, err := m.device(r)
 	if err != nil {
 		writeDeviceError(w, err)
 		return
 	}
+
+	principal := routesapi.PrincipalOf(r)
+	accessCtx, accessCancel := context.WithTimeout(r.Context(), accessCheckTimeout)
+	if err := m.checkUploadAccess(accessCtx, principal, d.ID); err != nil {
+		accessCancel()
+		writeQueueAccessError(w, err)
+		return
+	}
+	accessCancel()
 
 	upload, err := m.readUpload(r)
 	if err != nil {
@@ -251,60 +282,148 @@ func (m *module) upload(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	pathOnPrinter := "usb/" + upload.name
-	if upload.print {
-		started, callErr := m.devices.Print(r.Context(), deviceapi.PrintParams{
-			Principal: routesapi.PrincipalOf(r), ID: d.ID,
-			Storage: deviceapi.ModuleDataStorage, Source: upload.source,
-			Path: pathOnPrinter, KeepBoth: true, DeleteSource: true,
-		})
-		if callErr != nil {
-			// The RPC can fail after Connect has detached the staged source. Keep
-			// it for the age-based reaper rather than deleting a possible retry.
-			removeSource = false
-			writeDeviceError(w, callErr)
-			return
-		}
-		removeSource = false
-		pathOnPrinter = nonEmpty(started.Path, pathOnPrinter)
-		result := map[string]any{
-			"item":          map[string]any{"path": filepath.Base(pathOnPrinter)},
-			"print_started": false,
-			"print_queued":  true,
-		}
-		if started.TransferID != "" {
-			result["transfer_id"] = started.TransferID
-		}
-		if started.CommandID != "" {
-			result["command_id"] = started.CommandID
-		}
-		writeJSON(w, http.StatusOK, result)
+	accessCtx, accessCancel = context.WithTimeout(r.Context(), accessCheckTimeout)
+	if err := m.checkUploadAccess(accessCtx, principal, d.ID); err != nil {
+		accessCancel()
+		writeQueueAccessError(w, err)
+		return
+	}
+	accessCancel()
+	if err := r.Context().Err(); err != nil {
+		writeJSON(w, http.StatusRequestTimeout, map[string]any{"error": map[string]any{
+			"code": -1, "message": "upload request ended before queue admission",
+		}})
 		return
 	}
 
-	sent, callErr := m.devices.Send(r.Context(), deviceapi.SendParams{
-		Principal: routesapi.PrincipalOf(r), ID: d.ID,
-		Storage: deviceapi.ModuleDataStorage, Source: upload.source,
-		Path: pathOnPrinter, KeepBoth: true, DeleteSource: true,
+	receipt, err := m.enqueueUpload(r.Context(), uploadJob{
+		deviceID:  d.ID,
+		principal: principal,
+		name:      upload.name,
+		source:    upload.source,
+		size:      upload.size,
+		print:     upload.print,
 	})
-	if callErr != nil {
-		// See the print branch: a timeout/refusal does not prove that no
-		// transfer was handed to Connect.
-		removeSource = false
-		writeDeviceError(w, callErr)
+	if err != nil {
+		status := http.StatusConflict
+		if errors.Is(err, errQueueBlocked) {
+			status = http.StatusServiceUnavailable
+		} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			status = http.StatusRequestTimeout
+		}
+		writeJSON(w, status, map[string]any{"error": map[string]any{
+			"code": -1, "message": err.Error(),
+		}})
 		return
 	}
 	removeSource = false
-	pathOnPrinter = nonEmpty(sent.Path, pathOnPrinter)
+
 	result := map[string]any{
-		"item":          map[string]any{"path": filepath.Base(pathOnPrinter)},
-		"print_started": false,
-		"print_queued":  false,
+		"item":           map[string]any{"path": upload.name},
+		"print_started":  false,
+		"print_queued":   upload.print,
+		"queue_id":       receipt.id,
+		"queue_position": receipt.position,
 	}
-	if sent.TransferID != "" {
-		result["transfer_id"] = sent.TransferID
+	writeJSON(w, http.StatusAccepted, result)
+}
+
+func (m *module) queueStatus(w http.ResponseWriter, r *http.Request) {
+	d, err := m.device(r)
+	if err != nil {
+		writeDeviceError(w, err)
+		return
 	}
-	writeJSON(w, http.StatusOK, result)
+	writeJSON(w, http.StatusOK, map[string]any{"result": m.queueSnapshot(d.ID)})
+}
+
+func (m *module) resumeQueueRoute(w http.ResponseWriter, r *http.Request) {
+	queueID, ok := queueIDBody(w, r)
+	if !ok {
+		return
+	}
+	d, err := m.device(r)
+	if err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	if err := m.checkOperateAccess(r.Context(), routesapi.PrincipalOf(r), d.ID); err != nil {
+		writeQueueAccessError(w, err)
+		return
+	}
+	if err := m.resumeQueue(d.ID, queueID); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+			"code": -1, "message": err.Error(),
+		}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{"resumed": true}})
+}
+
+func (m *module) recoverDirectStartRoute(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ConfirmIdle bool `json:"confirm_idle"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || !body.ConfirmIdle {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{
+			"code": -32602, "message": "confirm_idle is required after inspecting the printer",
+		}})
+		return
+	}
+	d, err := m.device(r)
+	if err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	if err := m.checkOperateAccess(r.Context(), routesapi.PrincipalOf(r), d.ID); err != nil {
+		writeQueueAccessError(w, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), rpcTimeout+recoveryCheckDelay+rpcTimeout)
+	defer cancel()
+	if err := m.recoverDirectStart(ctx, d.ID); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+			"code": -1, "message": err.Error(),
+		}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{"recovered": true}})
+}
+
+func (m *module) discardQueueRoute(w http.ResponseWriter, r *http.Request) {
+	queueID, ok := queueIDBody(w, r)
+	if !ok {
+		return
+	}
+	d, err := m.device(r)
+	if err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	if err := m.checkOperateAccess(r.Context(), routesapi.PrincipalOf(r), d.ID); err != nil {
+		writeQueueAccessError(w, err)
+		return
+	}
+	if err := m.discardQueue(d.ID, queueID); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+			"code": -1, "message": err.Error(),
+		}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{"discarded": true}})
+}
+
+func queueIDBody(w http.ResponseWriter, r *http.Request) (string, bool) {
+	var body struct {
+		QueueID string `json:"queue_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || strings.TrimSpace(body.QueueID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{
+			"code": -32602, "message": "queue_id is required",
+		}})
+		return "", false
+	}
+	return strings.TrimSpace(body.QueueID), true
 }
 
 func (m *module) gcodeScript(w http.ResponseWriter, r *http.Request) {
@@ -333,12 +452,55 @@ func (m *module) gcodeScript(w http.ResponseWriter, r *http.Request) {
 			writeDeviceError(w, err)
 			return
 		}
-		if _, err = m.devices.Print(r.Context(), deviceapi.PrintParams{
-			Principal: routesapi.PrincipalOf(r), ID: d.ID, Path: "usb/" + filename,
-		}); err != nil {
+		startCtx, startCancel := context.WithTimeout(r.Context(), rpcTimeout)
+		defer startCancel()
+		op, reservation, coverageID, reserveErr := m.reserveDirectStart(startCtx, d.ID)
+		if reserveErr != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+				"code": -1, "message": reserveErr.Error(),
+			}})
+			return
+		}
+		if err := op.lockContext(startCtx); err != nil {
+			op.clearStarting(reservation)
 			writeDeviceError(w, err)
 			return
 		}
+		defer op.unlock()
+		if err := startCtx.Err(); err != nil {
+			op.clearStarting(reservation)
+			writeDeviceError(w, err)
+			return
+		}
+		if !op.ownsReservation(reservation) || !m.events.coverageCurrent(coverageID) {
+			op.clearStarting(reservation)
+			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": -1, "message": "printer ownership or event coverage changed before print start"}})
+			return
+		}
+		releaseDispatch, ok := m.events.beginDispatch(coverageID)
+		if !ok {
+			op.clearDispatch(reservation)
+			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": -1, "message": "event coverage changed before print start"}})
+			return
+		}
+		defer releaseDispatch()
+		if startCtx.Err() != nil || !op.beginDispatch(reservation) {
+			op.clearStarting(reservation)
+			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": -1, "message": "print start expired or printer became active"}})
+			return
+		}
+		started, printErr := m.devices.Print(startCtx, deviceapi.PrintParams{
+			Principal: routesapi.PrincipalOf(r), ID: d.ID, Path: "usb/" + filename,
+		})
+		op.finishDispatch(reservation)
+		if printErr != nil {
+			if definiteStartError(printErr) {
+				op.clearDispatch(reservation)
+			}
+			writeDeviceError(w, printErr)
+			return
+		}
+		m.trackDirectPrint(d.ID, started.CommandID, reservation, "usb/"+filename)
 		writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{}})
 		return
 	}
@@ -362,20 +524,91 @@ func (m *module) gcodeScript(w http.ResponseWriter, r *http.Request) {
 		writeDeviceError(w, err)
 		return
 	}
-	result, err := m.devices.Command(r.Context(), deviceapi.CommandParams{
+	m24 := isM24Script(script)
+	startCtx, startCancel := context.WithTimeout(r.Context(), rpcTimeout)
+	defer startCancel()
+	var op *printerGate
+	var reservation, coverageID uint64
+	if m24 {
+		var reserveErr error
+		op, reservation, coverageID, reserveErr = m.reserveDirectStart(startCtx, d.ID)
+		if reserveErr != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+				"code": -1, "message": reserveErr.Error(),
+			}})
+			return
+		}
+		if err := op.lockContext(startCtx); err != nil {
+			op.clearStarting(reservation)
+			writeDeviceError(w, err)
+			return
+		}
+		defer op.unlock()
+		if err := startCtx.Err(); err != nil {
+			op.clearStarting(reservation)
+			writeDeviceError(w, err)
+			return
+		}
+		if !op.ownsReservation(reservation) || !m.events.coverageCurrent(coverageID) {
+			op.clearStarting(reservation)
+			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": -1, "message": "printer ownership or event coverage changed before command"}})
+			return
+		}
+		releaseDispatch, ok := m.events.beginDispatch(coverageID)
+		if !ok {
+			op.clearDispatch(reservation)
+			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": -1, "message": "event coverage changed before command"}})
+			return
+		}
+		defer releaseDispatch()
+		if startCtx.Err() != nil || !op.beginDispatch(reservation) {
+			op.clearStarting(reservation)
+			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": -1, "message": "command expired or printer became active"}})
+			return
+		}
+	}
+	result, err := m.devices.Command(startCtx, deviceapi.CommandParams{
 		Principal: routesapi.PrincipalOf(r), ID: d.ID, Verb: verb, Args: args,
 	})
+	if op != nil {
+		op.finishDispatch(reservation)
+	}
 	if err != nil {
+		if op != nil {
+			if definiteStartError(err) {
+				op.clearDispatch(reservation)
+			}
+		}
 		writeDeviceError(w, err)
 		return
 	}
 	if !result.OK {
+		if op != nil {
+			op.clearDispatch(reservation)
+		}
 		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
 			"code": -1, "message": nonEmpty(result.MachineReason, "printer refused the command"),
 		}})
 		return
 	}
+	// M24 has no returned command ID; explicit recovery must release its fence.
 	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{}})
+}
+
+func isM24Script(script string) bool {
+	fields := strings.Fields(script)
+	if len(fields) == 0 {
+		return false
+	}
+	word := fields[0]
+	if len(word) < 2 || (word[0] != 'M' && word[0] != 'm') {
+		return false
+	}
+	i := 1
+	for i < len(word) && word[i] >= '0' && word[i] <= '9' {
+		i++
+	}
+	return strings.EqualFold(word[:i], "M24")
 }
 
 func sdcardPrintFilename(script string) (string, bool) {
@@ -422,18 +655,62 @@ func (m *module) startPrint(w http.ResponseWriter, r *http.Request) {
 		writeDeviceError(w, err)
 		return
 	}
-	if _, err = m.devices.Print(r.Context(), deviceapi.PrintParams{
-		Principal: routesapi.PrincipalOf(r), ID: d.ID, Path: "usb/" + filename,
-	}); err != nil {
+	startCtx, startCancel := context.WithTimeout(r.Context(), rpcTimeout)
+	defer startCancel()
+	op, reservation, coverageID, reserveErr := m.reserveDirectStart(startCtx, d.ID)
+	if reserveErr != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+			"code": -1, "message": reserveErr.Error(),
+		}})
+		return
+	}
+	if err := op.lockContext(startCtx); err != nil {
+		op.clearStarting(reservation)
 		writeDeviceError(w, err)
 		return
 	}
+	defer op.unlock()
+	if err := startCtx.Err(); err != nil {
+		op.clearStarting(reservation)
+		writeDeviceError(w, err)
+		return
+	}
+	if !op.ownsReservation(reservation) || !m.events.coverageCurrent(coverageID) {
+		op.clearStarting(reservation)
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": -1, "message": "printer ownership or event coverage changed before print start"}})
+		return
+	}
+	releaseDispatch, ok := m.events.beginDispatch(coverageID)
+	if !ok {
+		op.clearDispatch(reservation)
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": -1, "message": "event coverage changed before print start"}})
+		return
+	}
+	defer releaseDispatch()
+	if startCtx.Err() != nil || !op.beginDispatch(reservation) {
+		op.clearStarting(reservation)
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": -1, "message": "print start expired or printer became active"}})
+		return
+	}
+	started, printErr := m.devices.Print(startCtx, deviceapi.PrintParams{
+		Principal: routesapi.PrincipalOf(r), ID: d.ID, Path: "usb/" + filename,
+	})
+	op.finishDispatch(reservation)
+	if printErr != nil {
+		if definiteStartError(printErr) {
+			op.clearDispatch(reservation)
+		}
+		writeDeviceError(w, printErr)
+		return
+	}
+	m.trackDirectPrint(d.ID, started.CommandID, reservation, "usb/"+filename)
 	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{}})
 }
 
 type uploadFile struct {
 	name   string
 	source string
+	size   int64
 	print  bool
 }
 
@@ -495,7 +772,13 @@ func (m *module) readUpload(r *http.Request) (uploadFile, error) {
 				_ = os.Remove(file.Name())
 				return uploadFile{}, fmt.Errorf("close upload: %w", closeErr)
 			}
+			info, statErr := os.Stat(file.Name())
+			if statErr != nil {
+				_ = os.Remove(file.Name())
+				return uploadFile{}, fmt.Errorf("stat upload: %w", statErr)
+			}
 			out.name = filename
+			out.size = info.Size()
 			// Prusa Connect's UI recognizes this path as a temporary source and
 			// falls back to the thumbnail read from the printer after the transfer.
 			out.source = filepath.ToSlash(filepath.Join(".pcl-incoming", filepath.Base(file.Name())))
@@ -844,6 +1127,16 @@ func writeDeviceError(w http.ResponseWriter, err error) {
 	status := http.StatusServiceUnavailable
 	if errors.Is(err, deviceapi.ErrNoDevice) || errors.Is(err, deviceapi.ErrNoFile) {
 		status = http.StatusNotFound
+	}
+	writeJSON(w, status, map[string]any{"error": map[string]any{
+		"code": -1, "message": err.Error(),
+	}})
+}
+
+func writeQueueAccessError(w http.ResponseWriter, err error) {
+	status := http.StatusServiceUnavailable
+	if errors.Is(err, errQueuePermission) {
+		status = http.StatusForbidden
 	}
 	writeJSON(w, status, map[string]any{"error": map[string]any{
 		"code": -1, "message": err.Error(),

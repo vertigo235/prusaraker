@@ -14,6 +14,49 @@ It provides:
 
 The extension does not modify OrcaSlicer or the Prusa Connect server binary.
 
+Uploads are accepted into a small per-printer FIFO queue. The response means
+that prusaraker accepted the staged file, not that it has landed yet. The queue
+serializes transfers, waits for Connect transfer settlement, confirms the
+destination before starting the next file, and waits for queued prints to
+appear in Connect's job state and settle successfully (`JobFinished`) before
+the next queued file starts. Inspect a queue with `GET /{printer}/server/files/queue`.
+
+Uploads never create `[1]` copies and never delete an existing printer file
+behind Connect's transfer reservation. If the destination already exists, the
+queue stops safely before transferring; delete the old file on the printer,
+then resume that pre-transfer job. Never delete the destination of a job that
+has already transferred. This avoids losing the old file on a busy refusal. The
+module checks the submitter's operate/read-storage permissions before accepting
+and again before each module-owned transfer or print. A failed queue stops for
+that printer; inspect the queue and the printer before explicitly resuming with
+`POST /{printer}/server/files/queue/resume` and `{"queue_id":"..."}`. Resume is
+not a retry of an ambiguous transfer or print. A failed head can instead be
+discarded, preserving later jobs, with
+`POST /{printer}/server/files/queue/discard`; discard removes the staged upload
+but does not cancel a print already accepted by the printer. If the discarded
+operation is unresolved, its printer fence survives and the tail stays blocked.
+Status reports `recovery_required`, even when the queue is empty.
+
+For an unresolved start (including raw `M24`, which returns no command ID), or
+a discarded ambiguous operation, inspect the printer and use
+`POST /{printer}/server/files/queue/recover` with `{"confirm_idle":true}`.
+This is an **operator override**, not cancellation or proof a delayed command
+cannot execute: two idle checks are required. Then explicitly resume the blocked
+tail. All recovery actions require operate permission.
+
+After a failure, a transferred upload cannot be automatically started from its
+saved path: Connect exposes no immutable file identity or content hash. Discard
+and re-upload it instead. A previously issued print may only be reconciled by
+its command ID, printer, destination (including FAT aliases), and job ID; it is
+never reissued. Unrelated printer events cannot release an unresolved start.
+
+The queue is limited to 16 jobs and 4 GiB per printer. Each staged upload request
+is limited to 1 GiB (`max_mib: 1024` in `module.yaml`). The internal Connect event
+feed is required for settlement. Local stream-open is only best-effort coverage;
+the SDK provides no quiet-stream acceptance acknowledgement. Other Connect
+clients can still race printer files and commands; this extension cannot lock
+them out.
+
 ## Build
 
 This checkout is developed beside the Prusa Connect checkout because it uses
@@ -56,19 +99,23 @@ Install the release with the Prusa Connect binary while the server is stopped
 (or through the module-install API):
 
 ```sh
-prusa-connect module add github.com/vertigo235/prusaraker@0.2.1 \
+prusa-connect module add github.com/vertigo235/prusaraker@0.3.0 \
   -from /apps/prusaraker/dist -approve
 ```
 
-By default the module is served under its namespace. The direct module URL for
-printer `PRINTER_ID` is:
+`-approve` grants the module's organization-wide observe/read-storage needs;
+operate may still require an explicit per-printer module grant. The API key
+used by Orca must also belong to a person allowed to operate that printer and
+read storage. By default the module is served under its namespace. The direct
+module URL for printer `PRINTER_ID` is:
 
 ```text
 http://SERVER:PORT/api/v1/modules/com.github.aux.vertigo235.prusaraker/PRINTER_ID
 ```
 
 The API credential entered in OrcaSlicer must be a Prusa Connect API
-credential that can view and operate the printer and reach the module resource.
+credential that can view and operate the printer, read storage, and reach the
+module resource.
 OrcaSlicer sends it as `X-Api-Key`.
 
 ### Python printer agent
@@ -107,16 +154,19 @@ only `host:port`. Run the companion proxy with one listener per printer:
 }
 ```
 
-In the Docker deployment, use `prusaraker-proxy.example.json` and the compose
-sidecar. It publishes the same process on one loopback host port per printer
-and rewrites the Moonraker path to the selected printer. Run `make docker-proxy`
-to build the image or `make build-proxy` for a native binary. Copy the example
-to `prusaraker-proxy.local.json`, replace the placeholder printer IDs, and start
-the sidecar from the deployment workspace:
+In the Docker deployment, use `prusaraker-proxy.example.json` and the sidecar
+service in the workspace's `docker-compose.yml`. It publishes the same process
+with one listener per printer and rewrites the Moonraker path to the selected
+printer. Copy the example to `prusaraker-proxy.local.json`, replace the
+placeholder printer IDs, and build/start the stack from the deployment
+workspace:
 
 ```sh
-docker compose -f docker-compose.yml -f prusaraker-proxy.yml up -d --build prusaraker-proxy
+docker compose up -d --build prusaraker-proxy
 ```
+
+`make docker-proxy` still builds the image in isolation, and `make build-proxy`
+builds a native binary.
 
 Configure OrcaSlicer with `http://SERVER:8091` and the same Prusa Connect API
 key. Add another listener and port for each additional printer. The proxy
@@ -142,6 +192,8 @@ No WebSocket status stream is required for upload or filament synchronization.
 ## Deliberate limits
 
 This first version exposes only the Moonraker surface OrcaSlicer needs for
-storage, status, and lane synchronization. The command route supports named
-pause/resume/stop controls and single-line G-code; it does not emulate
-arbitrary Moonraker extensions, camera APIs, or a WebSocket monitor stream.
+storage, status, lane synchronization, and queued uploads. The command route
+supports named pause/resume/stop controls and single-line G-code; it does not
+emulate arbitrary Moonraker extensions, camera APIs, or a WebSocket monitor
+stream. Queue state is in memory and is lost when the module restarts; staged
+files are cleaned by the age-based sweep when the module is configured.
