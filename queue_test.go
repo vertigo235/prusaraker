@@ -536,6 +536,81 @@ func TestTransferRecoveryRetainsSettlementWithoutCoverage(t *testing.T) {
 	if err := m.waitForTransfer(ctx, waiter, "known-transfer"); err != nil {
 		t.Fatal(err)
 	}
+	m.events.transferEnded(event.TransferSettled{TransferID: "cancelled-transfer", State: event.TransferCancelled, Reason: "caller stopped the transfer"})
+	cancelled, err := m.newTransferWaiter(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancelled.cancel()
+	err = m.waitForTransfer(ctx, cancelled, "cancelled-transfer")
+	if err == nil || !transferWasSettled(err) {
+		t.Fatalf("cancelled transfer was treated as ambiguous: %v", err)
+	}
+}
+
+func TestSettledFailedTransferDoesNotFenceTail(t *testing.T) {
+	m := queueTestModule(t, func(_ context.Context, method wirerpc.Method, _ any) (json.RawMessage, error) {
+		if method == accessapi.MethodCheck {
+			return queueReply(accessapi.Decision{Allowed: true})
+		}
+		return nil, errors.New("unexpected RPC during settled-transfer discard: " + string(method))
+	})
+	head := stageQueueJob(t, m)
+	head.status = "failed"
+	head.attempted = true
+	head.transferID = "cancelled-transfer"
+	head.transferSettled = true
+	tail := &uploadJob{id: "q-2", deviceID: "p", name: "tail.gcode", source: ".pcl-incoming/.tail", size: 4, principal: "user:alice", landed: true}
+	tailPath := filepath.Join(m.dataDir(), "print", tail.source)
+	if err := os.MkdirAll(filepath.Dir(tailPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tailPath, []byte("G1X1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.queues = map[string]*printerQueue{"p": {blocked: true, bytes: 8, jobs: []*uploadJob{head, tail}}}
+
+	if err := m.discardQueue("p", head.id); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		snapshot := m.queueSnapshot("p")
+		if !snapshot.RecoveryRequired && !snapshot.Blocked {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("settled failed transfer fenced tail: %#v", m.queueSnapshot("p"))
+}
+
+func TestPrepareQueuedDispatchRetriesOwnershipChange(t *testing.T) {
+	m := queueTestModule(t, func(_ context.Context, method wirerpc.Method, _ any) (json.RawMessage, error) {
+		switch method {
+		case accessapi.MethodCheck:
+			return queueReply(accessapi.Decision{Allowed: true})
+		case deviceapi.MethodFiles:
+			return queueReply(queueListing(true))
+		case deviceapi.MethodJobs:
+			return queueReply(deviceapi.Jobs{})
+		default:
+			return nil, errors.New("unexpected RPC during dispatch retry: " + string(method))
+		}
+	})
+	gate := m.printerOperation("p")
+	gate.setActive("external")
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		gate.finishActive("external")
+	}()
+
+	ctx, cancel := context.WithTimeout(m.ctx, time.Second)
+	defer cancel()
+	release, _, err := m.prepareQueuedDispatchRetry(ctx, &uploadJob{deviceID: "p", principal: "user:alice", name: "part.gcode", size: 4}, "usb/part.gcode", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
 }
 
 func TestRepeatedDiscardKeepsTailBlockedAfterRecovery(t *testing.T) {

@@ -7,7 +7,7 @@
   import { Alert, Button, Card } from '@prusa/connect-ui/primitives';
 
   import { currentHost } from './host';
-  import { readQueue, resumeJob, discardJob, type QueueStatus } from './queue';
+  import { readQueue, resumeJob, discardJob, recoverQueue, type QueueStatus } from './queue';
   import { bytesOf } from './format';
 
   let { deviceId }: { deviceId: string } = $props();
@@ -50,6 +50,10 @@
   const discard = (jobId: string) => {
     if (!confirm(t('queue.discardConfirm'))) return;
     void act(discardJob(deviceId, jobId), t('queue.discardFailed'));
+  };
+  const recover = () => {
+    if (!confirm(t('queue.recoverConfirm'))) return;
+    void act(recoverQueue(deviceId), t('queue.recoverFailed'));
   };
 
   void load();
@@ -98,6 +102,7 @@
         {/if}
         {#if status.recovery_required}
           <span class="queue-blocked-detail">{t('queue.recoveryRequired')}</span>
+          <Button size="sm" variant="secondary" pending={pending} onclick={recover}>{t('queue.recover')}</Button>
         {/if}
       </Card>
     {:else if status.jobs.length === 0}
@@ -144,7 +149,7 @@
   .queue-bytes { margin: 0; font-size: 0.8rem; color: var(--color-muted-foreground, #6b7280); }
   .queue-count { font-variant-numeric: tabular-nums; }
   .queue-hint, .queue-empty { margin: 0; color: var(--color-muted-foreground, #6b7280); }
-  .queue-blocked { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; color: #92400e; }
+  .queue-blocked { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; color: #92400e; }
   .queue-blocked-detail { color: #92400e; }
   .queue-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
   .queue-job { padding: 10px 12px; border: 1px solid var(--color-border, #e5e7eb); border-radius: 6px; display: flex; flex-direction: column; gap: 6px; }

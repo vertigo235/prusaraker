@@ -46,3 +46,10 @@ export async function discardJob(printerId: string, queueId: string): Promise<vo
   const routes = bind(host.client);
   await routes.fileQueueDiscard({ path: { printer: printerId }, body: { queue_id: queueId } });
 }
+
+/** Clears a printer fence after the operator has inspected and confirmed the printer is idle. */
+export async function recoverQueue(printerId: string): Promise<void> {
+  const host = currentHost();
+  const routes = bind(host.client);
+  await routes.fileQueueRecover({ path: { printer: printerId }, body: { confirm_idle: true } });
+}

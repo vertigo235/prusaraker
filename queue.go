@@ -38,6 +38,10 @@ const (
 
 var (
 	errEventStreamInterrupted = errors.New("event stream interrupted; operation outcome remains unknown")
+	errDispatchStateChanged   = errors.New("printer ownership or event coverage changed before dispatch")
+	errPrinterActive          = errors.New("printer is already printing; inspect it, then resume this queue job")
+	errPrintStartInFlight     = errors.New("printer has a print start in flight; inspect it, then resume this queue job")
+	errQueueRecoveryRequired  = errors.New("operator recovery is required before dispatching another operation")
 	errQueueFull              = errors.New("prusaraker: printer upload queue is full")
 	errQueueBlocked           = errors.New("prusaraker: printer upload queue is blocked after a failed job")
 	errQueuePermission        = errors.New("prusaraker: the caller is not allowed to queue this upload")
@@ -928,11 +932,7 @@ func (m *module) processUploadJob(job *uploadJob) error {
 	if m.events == nil {
 		return errors.New("cannot confirm transfer settlement: event tracker is unavailable")
 	}
-	coverageID, err := m.events.waitCoverage(transferCtx)
-	if err != nil {
-		return fmt.Errorf("wait for event coverage: %w", err)
-	}
-	releaseDispatch, err := m.prepareQueuedDispatch(transferCtx, job, coverageID, pathOnPrinter, false)
+	releaseDispatch, coverageID, err := m.prepareQueuedDispatchRetry(transferCtx, job, pathOnPrinter, false)
 	if err != nil {
 		return err
 	}
@@ -969,6 +969,7 @@ func (m *module) processUploadJob(job *uploadJob) error {
 	job.transferID = sent.TransferID
 	job.landedPath = nonEmpty(sent.Path, pathOnPrinter)
 	if err := m.waitForTransfer(transferCtx, waiter, sent.TransferID); err != nil {
+		job.transferSettled = transferWasSettled(err)
 		return err
 	}
 	job.transferSettled = true
@@ -995,6 +996,7 @@ func (m *module) reconcileJob(ctx context.Context, job *uploadJob, target string
 				return err
 			}
 			if err := m.waitForTransfer(transferCtx, waiter, job.transferID); err != nil {
+				job.transferSettled = transferWasSettled(err)
 				return err
 			}
 			job.transferSettled = true
@@ -1045,11 +1047,7 @@ func (m *module) startAndWaitPrint(job *uploadJob, target string) error {
 	if err := m.waitForWritableLanding(ctx, job, target); err != nil {
 		return err
 	}
-	coverageID, err := m.events.waitCoverage(ctx)
-	if err != nil {
-		return fmt.Errorf("wait for event coverage: %w", err)
-	}
-	releaseDispatch, err := m.prepareQueuedDispatch(ctx, job, coverageID, target, true)
+	releaseDispatch, _, err := m.prepareQueuedDispatchRetry(ctx, job, target, true)
 	if err != nil {
 		return err
 	}
@@ -1088,6 +1086,32 @@ func (m *module) startAndWaitPrint(job *uploadJob, target string) error {
 }
 
 // Checks happen after the fleet dispatch wait; event callbacks remain free to invalidate printer state.
+func (m *module) prepareQueuedDispatchRetry(ctx context.Context, job *uploadJob, target string, printing bool) (func(), uint64, error) {
+	for {
+		coverageID, err := m.events.waitCoverage(ctx)
+		if err != nil {
+			return nil, 0, fmt.Errorf("wait for event coverage: %w", err)
+		}
+		release, err := m.prepareQueuedDispatch(ctx, job, coverageID, target, printing)
+		if err == nil {
+			return release, coverageID, nil
+		}
+		if !errors.Is(err, errDispatchStateChanged) && !errors.Is(err, errPrinterActive) && !errors.Is(err, errPrintStartInFlight) {
+			return nil, 0, err
+		}
+		if _, unresolved := m.printerOperation(job.deviceID).unresolvedGeneration(); unresolved {
+			return nil, 0, errQueueRecoveryRequired
+		}
+		timer := time.NewTimer(settlementRetryDelay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, 0, ctx.Err()
+		}
+	}
+}
+
 func (m *module) prepareQueuedDispatch(ctx context.Context, job *uploadJob, coverageID uint64, target string, printing bool) (func(), error) {
 	release, ok := m.events.beginDispatch(coverageID)
 	if !ok {
@@ -1138,8 +1162,11 @@ func (m *module) prepareQueuedDispatch(ctx context.Context, job *uploadJob, cove
 		// operations still do.
 		allowed = gate.transferAllowedAt(gate.revisionNow())
 	}
-	if !allowed || !m.events.coverageCurrent(coverageID) {
-		return nil, errors.New("printer ownership or event coverage changed before dispatch")
+	if !m.events.coverageCurrent(coverageID) {
+		return nil, errEventStreamInterrupted
+	}
+	if !allowed {
+		return nil, errDispatchStateChanged
 	}
 	prepared = true
 	return release, nil
@@ -1280,11 +1307,17 @@ func (m *module) recoverDirectStart(ctx context.Context, deviceID string) error 
 }
 
 func (m *module) waitForPrinterIdle(ctx context.Context, deviceID string) error {
+	gate := m.printerOperation(deviceID)
 	for {
 		if err := m.ensureNoActivePrint(ctx, deviceID); err == nil {
 			return nil
-		} else if !m.printerOperation(deviceID).activeNow() {
-			return err
+		} else {
+			if _, unresolved := gate.unresolvedGeneration(); unresolved {
+				return errQueueRecoveryRequired
+			}
+			if !errors.Is(err, errPrinterActive) && !errors.Is(err, errPrintStartInFlight) && !gate.activeNow() {
+				return err
+			}
 		}
 
 		timer := time.NewTimer(recoveryCheckDelay)
@@ -1317,11 +1350,11 @@ func (m *module) ensureNoActivePrint(ctx context.Context, deviceID string) error
 		if gate.observeActiveAt(jobs.Current.ID, revision) {
 			gate.markUncertain()
 		}
-		return errors.New("printer is already printing; inspect it, then resume this queue job")
+		return errPrinterActive
 	}
 	gate.reconcileIdle(revision)
 	if gate.busy() {
-		return errors.New("printer has a print start in flight; inspect it, then resume this queue job")
+		return errPrintStartInFlight
 	}
 	return nil
 }
@@ -1402,7 +1435,7 @@ func (m *module) waitForTransfer(ctx context.Context, waiter *transferWaiter, tr
 			return result.err
 		}
 		if result.state != event.TransferDone {
-			return fmt.Errorf("transfer %s settled as %s: %s", transferID, result.state, nonEmpty(result.reason, "printer did not confirm the transfer"))
+			return &settledTransferError{transferID: transferID, state: result.state, reason: result.reason}
 		}
 		return nil
 	case <-ctx.Done():
@@ -1415,6 +1448,21 @@ type transferOutcome struct {
 	state  string
 	reason string
 	err    error
+}
+
+type settledTransferError struct {
+	transferID string
+	state      string
+	reason     string
+}
+
+func (e *settledTransferError) Error() string {
+	return fmt.Sprintf("transfer %s settled as %s: %s", e.transferID, e.state, nonEmpty(e.reason, "the printer did not confirm the transfer"))
+}
+
+func transferWasSettled(err error) bool {
+	var settled *settledTransferError
+	return errors.As(err, &settled)
 }
 
 func (m *module) waitForLanding(ctx context.Context, job *uploadJob, target string) error {
@@ -1688,6 +1736,9 @@ func canResumeQueueJob(job *uploadJob) bool {
 	if job == nil || job.status != "failed" {
 		return false
 	}
+	if job.attempted && job.transferSettled && !job.landed {
+		return false
+	}
 	if job.print && job.attempted && !job.printAttempted {
 		return false
 	}
@@ -1743,6 +1794,9 @@ func (m *module) resumeQueue(deviceID, queueID string) error {
 	job := queue.jobs[0]
 	if job.print && job.attempted && !job.printAttempted {
 		return errors.New("cannot safely reuse a transferred file after a failure; discard and re-upload it")
+	}
+	if job.attempted && job.transferSettled && !job.landed {
+		return errors.New("the transfer already settled without a confirmed landing; discard and re-upload it")
 	}
 	if job.printAttempted && job.printID == "" && job.printCommandID != "" && m.events != nil {
 		id, err := m.events.startedForCommand(job.printCommandID, job.deviceID, nonEmpty(job.landedPath, "usb/"+job.name))
