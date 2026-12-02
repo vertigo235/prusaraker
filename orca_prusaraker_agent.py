@@ -385,7 +385,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             raise ValueError("queue printing requires connect_base_url (the Prusa Connect base URL)")
         try:
             validated = _validate_base_url(connect_base.strip())
-        except ValueError as error:
+        except Exception as error:
             raise ValueError("connect_base_url is not a valid HTTP(S) URL: " + str(error)) from error
         printer_id = config.get("queue_printer_id", "")
         printer_id_value = printer_id.strip() if isinstance(printer_id, str) else ""
@@ -400,13 +400,17 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         try:
             self._json_request("GET", QUEUE_EXTENSION_URL_PREFIX + "/queues/summary", connect_base, api_key, ca_file)
         except Exception:
+            if cancel_fn and cancel_fn():
+                raise UploadCancelled()
             return False
         if cancel_fn and cancel_fn():
             raise UploadCancelled()
         return True
 
-    def _add_to_queue(self, connect_base, printer_id, api_key, ca_file, filename):
+    def _add_to_queue(self, connect_base, printer_id, api_key, ca_file, filename, cancel_fn=None):
         """Adds the landed file on the printer to the queue extension."""
+        if cancel_fn and cancel_fn():
+            raise UploadCancelled()
         route = f"{QUEUE_EXTENSION_URL_PREFIX}/printers/{urllib.parse.quote(printer_id, safe='')}/entries"
         self._json_request("POST", route, connect_base, api_key, ca_file, {"path": "usb/" + filename})
 
@@ -425,7 +429,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         filename = _safe_upload_name(name, extension) or ("print" + extension)
         response = self._upload_multipart(source, name, False, cancel_fn, guard, base_url, api_key, ca_file)
         try:
-            self._add_to_queue(connect_base, printer_id, api_key, ca_file, filename)
+            self._add_to_queue(connect_base, printer_id, api_key, ca_file, filename, cancel_fn)
         except Exception as error:
             raise RuntimeError("file uploaded but could not be added to the queue: " + str(error)) from error
         return response

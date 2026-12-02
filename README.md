@@ -148,10 +148,10 @@ The Python agent reads optional plugin config values (its `get_config()` JSON):
     extension installed.
 - `connect_base_url` — the Prusa Connect base URL the queue extension is
   served from (e.g. `http://127.0.0.1:8090`). Required when `queue_print` is
-  not `"off"`.
+  `"on"`; optional in `"auto"`, where a missing or unreachable extension simply
+  falls back to direct printing.
 - `queue_printer_id` — the printer's GUID as Prusa Connect names it (the same
-  id the direct module URL embeds). Required when `queue_print` is not
-  `"off"`.
+  id the direct module URL embeds). Required when `queue_print` is `"on"`; optional in `"auto"`.
 
 The queue extension receives the file under `usb/<name>`, which is how files
 landed from the upload route are addressed. A rejected upload (e.g. access

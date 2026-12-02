@@ -221,9 +221,26 @@ class QueueHandoffBehaviorTests(unittest.TestCase):
         self.assertIn("connect_base_url", str(ctx.exception))
         self.assertNotIn("user:pass", str(ctx.exception))
 
-    def test_cancel_during_probe_raises_upload_cancelled(self):
-        agent = self._agent({"connect_base_url": "http://127.0.0.1:8090", "queue_printer_id": "79869dff-1e69-4cc1-ba47-290a07b601b5"})
+    def test_cancel_before_probe_raises_upload_cancelled(self):
+        agent = self._agent({})
         agent._json_request = lambda *a, **k: {}
         with self.assertRaises(self.agent_module.UploadCancelled):
             agent._queue_available("http://127.0.0.1:8090", "79869dff-1e69-4cc1-ba47-290a07b601b5", "key", None, lambda: True)
+
+    def test_cancel_after_probe_raises_upload_cancelled(self):
+        agent = self._agent({})
+        # cancel() returns False on the pre-probe check, then True on the post-probe check
+        check_state = iter([False, True])
+        agent._json_request = lambda *a, **k: {}
+        def cancel():
+            return next(check_state)
+        with self.assertRaises(self.agent_module.UploadCancelled):
+            agent._queue_available("http://127.0.0.1:8090", "79869dff-1e69-4cc1-ba47-290a07b601b5", "key", None, cancel)
+
+    def test_failed_probe_with_cancel_raises_upload_cancelled(self):
+        agent = self._agent({})
+        agent._json_request = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("unreachable"))
+        check_state = iter([False, True])
+        with self.assertRaises(self.agent_module.UploadCancelled):
+            agent._queue_available("http://127.0.0.1:8090", "79869dff-1e69-4cc1-ba47-290a07b601b5", "key", None, lambda: next(check_state))
 
