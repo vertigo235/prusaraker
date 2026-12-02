@@ -19,7 +19,11 @@ that prusaraker accepted the staged file, not that it has landed yet. The queue
 serializes transfers, waits for Connect transfer settlement, confirms the
 destination before starting the next file, and waits for queued prints to
 appear in Connect's job state and settle successfully (`JobFinished`) before
-the next queued file starts. Inspect a queue with `GET /{printer}/server/files/queue`.
+the next queued file starts. xBuddy may report a matching landed-size file as
+read-only while staging completes; landing confirmation polls for up to two
+minutes without resending the transfer. Storage transfers are allowed while a
+printer is printing; an upload-and-print job waits for the current print to
+finish before starting its own print. Inspect a queue with `GET /{printer}/server/files/queue`.
 
 Uploads never create `[1]` copies and never delete an existing printer file
 behind Connect's transfer reservation. If the destination already exists, the
@@ -28,11 +32,12 @@ then resume that pre-transfer job. Never delete the destination of a job that
 has already transferred. This avoids losing the old file on a busy refusal. The
 module checks the submitter's operate/read-storage permissions before accepting
 and again before each module-owned transfer or print. A failed queue stops for
-that printer; inspect the queue and the printer before explicitly resuming with
-`POST /{printer}/server/files/queue/resume` and `{"queue_id":"..."}`. Resume is
-not a retry of an ambiguous transfer or print. A failed head can instead be
-discarded, preserving later jobs, with
-`POST /{printer}/server/files/queue/discard`; discard removes the staged upload
+that printer; the Upload queue tab provides safe Retry and Discard actions for
+the blocked head. The same actions are available with
+`POST /{printer}/server/files/queue/resume` and
+`POST /{printer}/server/files/queue/discard`. Resume is not a retry of an
+ambiguous transfer or print; a transferred upload that never reached a safely
+confirmed print state remains discard-and-reupload only. Discard removes the staged upload
 but does not cancel a print already accepted by the printer. If the discarded
 operation is unresolved, its printer fence survives and the tail stays blocked.
 Status reports `recovery_required`, even when the queue is empty.
@@ -99,7 +104,7 @@ Install the release with the Prusa Connect binary while the server is stopped
 (or through the module-install API):
 
 ```sh
-prusa-connect module add github.com/vertigo235/prusaraker@0.3.0 \
+prusa-connect module add github.com/vertigo235/prusaraker@0.3.2 \
   -from /apps/prusaraker/dist -approve
 ```
 

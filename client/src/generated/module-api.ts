@@ -148,7 +148,10 @@ export interface paths {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                /** @description The printer whose queue is being discarded. */
+                printer: string;
+            };
             cookie?: never;
         };
         get?: never;
@@ -168,7 +171,10 @@ export interface paths {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                /** @description The printer whose queue operation is being recovered. */
+                printer: string;
+            };
             cookie?: never;
         };
         get?: never;
@@ -188,7 +194,10 @@ export interface paths {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                /** @description The printer whose queue is being resumed. */
+                printer: string;
+            };
             cookie?: never;
         };
         get?: never;
@@ -422,6 +431,7 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "queued" | "processing" | "failed";
                                 position: number;
+                                can_resume: boolean;
                                 error?: string;
                             }[];
                         };
@@ -434,7 +444,10 @@ export interface operations {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                /** @description The printer whose queue is being discarded. */
+                printer: string;
+            };
             cookie?: never;
         };
         requestBody: {
@@ -465,7 +478,10 @@ export interface operations {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                /** @description The printer whose queue operation is being recovered. */
+                printer: string;
+            };
             cookie?: never;
         };
         requestBody: {
@@ -497,7 +513,10 @@ export interface operations {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                /** @description The printer whose queue is being resumed. */
+                printer: string;
+            };
             cookie?: never;
         };
         requestBody: {

@@ -4,10 +4,10 @@
   restart of the server leaves the tab empty, never implies otherwise.
 -->
 <script lang="ts">
-  import { Alert, Card } from '@prusa/connect-ui/primitives';
+  import { Alert, Button, Card } from '@prusa/connect-ui/primitives';
 
   import { currentHost } from './host';
-  import { readQueue, type QueueStatus } from './queue';
+  import { readQueue, resumeJob, discardJob, type QueueStatus } from './queue';
   import { bytesOf } from './format';
 
   let { deviceId }: { deviceId: string } = $props();
@@ -17,6 +17,8 @@
 
   let status = $state<QueueStatus | undefined>(undefined);
   let failed = $state(false);
+  let actionError = $state("");
+  let pending = $state(false);
 
   const load = async () => {
     try {
@@ -26,6 +28,28 @@
       status = undefined;
       failed = true;
     }
+  };
+
+  const act = async (promise: Promise<void>, description: string) => {
+    if (pending) return;
+    pending = true;
+    actionError = "";
+    try {
+      await promise;
+      await load();
+    } catch (error) {
+      actionError = description + ': ' + (error instanceof Error ? error.message : String(error));
+    } finally {
+      pending = false;
+    }
+  };
+
+  const retry = (jobId: string) => {
+    void act(resumeJob(deviceId, jobId), t('queue.retryFailed'));
+  };
+  const discard = (jobId: string) => {
+    if (!confirm(t('queue.discardConfirm'))) return;
+    void act(discardJob(deviceId, jobId), t('queue.discardFailed'));
   };
 
   void load();
@@ -63,6 +87,10 @@
       <span class="queue-count">{bytesOf(status.max_bytes)}</span>
     </p>
 
+    {#if actionError}
+      <Alert variant="destructive">{actionError}</Alert>
+    {/if}
+
     {#if status.blocked || status.recovery_required}
       <Card class="queue-blocked">
         {#if status.blocked}
@@ -87,6 +115,17 @@
             </div>
             {#if job.error}
               <p class="queue-job-error">{job.error}</p>
+            {/if}
+            {#if status.blocked && job.position === 1 && job.status === 'failed'}
+              <div class="queue-job-actions">
+                {#if job.can_resume}
+                  <Button size="sm" variant="secondary" pending={pending} onclick={() => retry(job.queue_id)}>{t('queue.retry')}</Button>
+                {/if}
+                <Button size="sm" variant="destructive" pending={pending} onclick={() => discard(job.queue_id)}>{t('queue.discard')}</Button>
+              </div>
+              {#if !job.can_resume}
+                <p class="queue-discard-only">{t('queue.discardOnly')}</p>
+              {/if}
             {/if}
           </li>
         {/each}
@@ -115,6 +154,8 @@
   .queue-status { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; padding: 2px 7px; border-radius: 999px; background: #e0e7ff; color: #3730a3; }
   .queue-status.processing { background: #dcfce7; color: #166534; }
   .queue-status.failed { background: #fee2e2; color: #991b1b; }
+  .queue-job-actions { display: flex; gap: 8px; }
+  .queue-discard-only { margin: 0; color: #92400e; font-size: 0.8rem; }
   .queue-job-error { margin: 0; color: #991b1b; font-size: 0.8rem; white-space: pre-wrap; word-break: break-all; }
   .queue-footnote { margin: 0; font-size: 0.75rem; color: #6b7280; }
 </style>

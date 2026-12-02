@@ -1,7 +1,7 @@
 {
   "info": {
     "title": "prusaraker",
-    "version": "0.3.0",
+    "version": "0.3.2",
     "description": "Moonraker-compatible routes for one Prusa Connect printer. Paths are relative to the module mount."
   },
   "openapi": "3.1.0",
@@ -149,7 +149,8 @@
                               "queue_id",
                               "name",
                               "status",
-                              "position"
+                              "position",
+                              "can_resume"
                             ],
                             "properties": {
                               "queue_id": {
@@ -171,6 +172,9 @@
                               "position": {
                                 "type": "integer",
                                 "minimum": 1
+                              },
+                              "can_resume": {
+                                "type": "boolean"
                               },
                               "error": {
                                 "type": "string"
@@ -232,7 +236,19 @@
             "description": "Not the blocked head."
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "name": "printer",
+          "in": "path",
+          "required": true,
+          "description": "The printer whose queue is being discarded.",
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ]
     },
     "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/server/files/queue/recover": {
       "post": {
@@ -266,7 +282,19 @@
             "description": "Printer active, state changed, or no completed unresolved dispatch."
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "name": "printer",
+          "in": "path",
+          "required": true,
+          "description": "The printer whose queue operation is being recovered.",
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ]
     },
     "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/server/files/queue/resume": {
       "post": {
@@ -300,7 +328,19 @@
             "description": "Not the blocked head, unsafe resume, or printer recovery required."
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "name": "printer",
+          "in": "path",
+          "required": true,
+          "description": "The printer whose queue is being resumed.",
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ]
     },
     "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/server/files/roots": {
       "get": {
@@ -318,7 +358,7 @@
       "post": {
         "operationId": "file-upload",
         "summary": "Queue an upload and optionally start a print",
-        "description": "Accepts Moonraker's multipart file upload with root and print fields. The response acknowledges the module queue; the file is transferred later.",
+        "description": "Accepts Moonraker's multipart file upload with root and print fields. The response acknowledges the module queue; storage transfer may proceed while the printer is printing, and an upload-and-print job waits for the current print before starting.",
         "requestBody": {
           "required": true,
           "content": {

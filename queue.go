@@ -21,19 +21,19 @@ import (
 )
 
 const (
-	maxQueuedJobs        = 16
-	maxQueuedBytes       = 4 << 30
-	accessCheckTimeout   = 30 * time.Second
-	rpcTimeout           = 30 * time.Second
-	transferTimeout      = 2 * time.Hour
-	printTimeout         = 24 * time.Hour
-	landingAttempts      = 5
-	landingRetryDelay    = time.Second
-	printStartTimeout    = 30 * time.Second
-	settlementRetryDelay = 500 * time.Millisecond
-	settlementPollDelay  = 5 * time.Second
-	recoveryCheckDelay   = 2 * time.Second
-	maxFileListingPage   = deviceapi.MaxPageLimit
+	maxQueuedJobs         = 16
+	maxQueuedBytes        = 4 << 30
+	accessCheckTimeout    = 30 * time.Second
+	rpcTimeout            = 30 * time.Second
+	transferTimeout       = 2 * time.Hour
+	printTimeout          = 24 * time.Hour
+	landingConfirmTimeout = 2 * time.Minute
+	landingRetryDelay     = 2 * time.Second
+	printStartTimeout     = 30 * time.Second
+	settlementRetryDelay  = 500 * time.Millisecond
+	settlementPollDelay   = 5 * time.Second
+	recoveryCheckDelay    = 2 * time.Second
+	maxFileListingPage    = deviceapi.MaxPageLimit
 )
 
 var (
@@ -299,6 +299,18 @@ func (g *printerGate) idleAt(revision uint64) bool {
 	g.stateMu.Lock()
 	defer g.stateMu.Unlock()
 	return g.revision == revision && !g.starting && !g.inFlight && !g.active
+}
+
+func (g *printerGate) transferAllowedAt(revision uint64) bool {
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	return g.revision == revision && !g.starting && !g.inFlight
+}
+
+func (g *printerGate) activeNow() bool {
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	return g.active
 }
 
 func (g *printerGate) ownsReservation(generation uint64) bool {
@@ -706,11 +718,12 @@ type queueReceipt struct {
 }
 
 type queueView struct {
-	ID       string `json:"queue_id"`
-	Name     string `json:"name"`
-	Status   string `json:"status"`
-	Position int    `json:"position"`
-	Error    string `json:"error,omitempty"`
+	ID        string `json:"queue_id"`
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	Position  int    `json:"position"`
+	CanResume bool   `json:"can_resume"`
+	Error     string `json:"error,omitempty"`
 }
 
 type queueSnapshot struct {
@@ -1026,6 +1039,9 @@ func (m *module) startAndWaitPrint(job *uploadJob, target string) error {
 	if m.events == nil {
 		return errors.New("cannot confirm print start: event tracker is unavailable")
 	}
+	if err := m.waitForPrinterIdle(ctx, job.deviceID); err != nil {
+		return fmt.Errorf("wait for printer before print: %w", err)
+	}
 	coverageID, err := m.events.waitCoverage(ctx)
 	if err != nil {
 		return fmt.Errorf("wait for event coverage: %w", err)
@@ -1099,8 +1115,10 @@ func (m *module) prepareQueuedDispatch(ctx context.Context, job *uploadJob, cove
 	} else if err := m.ensureDestinationAvailable(checkCtx, job, target); err != nil {
 		return nil, err
 	}
-	if err := m.ensurePrinterIdle(checkCtx, job); err != nil {
-		return nil, err
+	if printing {
+		if err := m.ensurePrinterIdle(checkCtx, job); err != nil {
+			return nil, err
+		}
 	}
 	gate := m.printerOperation(job.deviceID)
 	revision := gate.revisionNow()
@@ -1110,7 +1128,14 @@ func (m *module) prepareQueuedDispatch(ctx context.Context, job *uploadJob, cove
 	if err := checkCtx.Err(); err != nil {
 		return nil, err
 	}
-	if !gate.idleAt(revision) || !m.events.coverageCurrent(coverageID) {
+	allowed := gate.idleAt(revision)
+	if !printing {
+		// An external print may start during the final authorization check;
+		// that does not make a storage transfer unsafe. Starting/in-flight
+		// operations still do.
+		allowed = gate.transferAllowedAt(gate.revisionNow())
+	}
+	if !allowed || !m.events.coverageCurrent(coverageID) {
 		return nil, errors.New("printer ownership or event coverage changed before dispatch")
 	}
 	prepared = true
@@ -1251,9 +1276,27 @@ func (m *module) recoverDirectStart(ctx context.Context, deviceID string) error 
 	return nil
 }
 
+func (m *module) waitForPrinterIdle(ctx context.Context, deviceID string) error {
+	for {
+		if err := m.ensureNoActivePrint(ctx, deviceID); err == nil {
+			return nil
+		} else if !m.printerOperation(deviceID).activeNow() {
+			return err
+		}
+
+		timer := time.NewTimer(recoveryCheckDelay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
+}
+
 func (m *module) ensurePrinterIdle(ctx context.Context, job *uploadJob) error {
 	if err := m.ensureNoActivePrint(ctx, job.deviceID); err != nil {
-		return fmt.Errorf("check printer before sending: %w", err)
+		return fmt.Errorf("check printer before starting print: %w", err)
 	}
 	return nil
 }
@@ -1372,45 +1415,42 @@ type transferOutcome struct {
 }
 
 func (m *module) waitForLanding(ctx context.Context, job *uploadJob, target string) error {
-	for attempt := 0; attempt < landingAttempts; attempt++ {
-		file, found, err := m.findDestination(ctx, job, target)
+	return m.waitForLandingWithin(ctx, job, target, landingConfirmTimeout, landingRetryDelay)
+}
+
+func (m *module) waitForLandingWithin(ctx context.Context, job *uploadJob, target string, timeout, retryDelay time.Duration) error {
+	deadline, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	lastObservation := "the printer did not list the file"
+	for {
+		file, found, err := m.findDestination(deadline, job, target)
 		if err != nil {
-			if attempt+1 == landingAttempts {
-				return fmt.Errorf("confirm %s after transfer: %w", target, err)
-			}
-			timer := time.NewTimer(landingRetryDelay)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return fmt.Errorf("wait for %s to land: %w", target, ctx.Err())
-			}
-			continue
-		}
-		if found {
+			lastObservation = err.Error()
+		} else if found {
 			if err := landedFile(file, job.size, target); err == nil {
 				return nil
 			} else if file.ReadOnly {
-				// xBuddy reports a landed-size file as read-only while it is
+				// xBuddy can report a matching file as read-only while it is
 				// still moving out of its staging area.
-				if attempt+1 == landingAttempts {
-					return err
-				}
+				lastObservation = fmt.Sprintf("printer reports size %d and read-only=true", file.Size)
 			} else {
 				return err
 			}
+		} else {
+			lastObservation = "the printer did not list the destination"
 		}
-		if attempt+1 < landingAttempts {
-			timer := time.NewTimer(landingRetryDelay)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
+
+		timer := time.NewTimer(retryDelay)
+		select {
+		case <-timer.C:
+		case <-deadline.Done():
+			if ctx.Err() != nil {
 				return fmt.Errorf("wait for %s to land: %w", target, ctx.Err())
 			}
+			return fmt.Errorf("confirm %s after transfer: timed out after %s (%s)", target, timeout, lastObservation)
 		}
 	}
-	return fmt.Errorf("transfer completed without confirming %s on the printer", target)
 }
 
 func (m *module) waitForPrintStart(ctx context.Context, commandID, deviceID, target string) (string, error) {
@@ -1631,6 +1671,19 @@ func (m *module) workerContext() context.Context {
 	return context.Background()
 }
 
+func canResumeQueueJob(job *uploadJob) bool {
+	if job == nil || job.status != "failed" {
+		return false
+	}
+	if job.print && job.attempted && !job.printAttempted {
+		return false
+	}
+	if (job.attempted && job.transferID == "") || (job.printAttempted && job.printID == "" && job.printOutcome == "") {
+		return false
+	}
+	return true
+}
+
 func (m *module) queueSnapshot(deviceID string) queueSnapshot {
 	_, recoveryRequired := m.printerOperation(deviceID).unresolvedGeneration()
 	m.queueMu.Lock()
@@ -1649,11 +1702,12 @@ func (m *module) queueSnapshot(deviceID string) queueSnapshot {
 	}
 	for index, job := range queue.jobs {
 		out.Jobs = append(out.Jobs, queueView{
-			ID:       job.id,
-			Name:     job.name,
-			Status:   job.status,
-			Position: index + 1,
-			Error:    job.err,
+			ID:        job.id,
+			Name:      job.name,
+			Status:    job.status,
+			Position:  index + 1,
+			CanResume: canResumeQueueJob(job),
+			Error:     job.err,
 		})
 	}
 	return out

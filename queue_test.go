@@ -222,8 +222,11 @@ func TestJobEventDuringFinalAuthorizationStopsQueuedDispatch(t *testing.T) {
 		if release != nil {
 			release()
 		}
-		if err == nil {
-			t.Fatal("authorized dispatch using stale idle state")
+		if printing && err == nil {
+			t.Fatal("authorized print dispatch using stale idle state")
+		}
+		if !printing && err != nil {
+			t.Fatalf("transfer dispatch was blocked by an active print: %v", err)
 		}
 	}
 }

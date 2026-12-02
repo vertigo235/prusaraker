@@ -9,6 +9,7 @@ export interface QueueJob {
   name: string;
   status: QueueJobStatus;
   position: number;
+  can_resume: boolean;
   error?: string | undefined;
 }
 
@@ -30,4 +31,18 @@ export async function readQueue(printerId: string): Promise<QueueStatus> {
   const routes = bind(host.client);
   const response = await routes.fileQueueStatus({ path: { printer: printerId } });
   return response.result;
+}
+
+/** Resumes a failed head so the queue can progress past it. Returns nothing. */
+export async function resumeJob(printerId: string, queueId: string): Promise<void> {
+  const host = currentHost();
+  const routes = bind(host.client);
+  await routes.fileQueueResume({ path: { printer: printerId }, body: { queue_id: queueId } });
+}
+
+/** Discards a failed job and its staged source; the printer-side file is untouched. */
+export async function discardJob(printerId: string, queueId: string): Promise<void> {
+  const host = currentHost();
+  const routes = bind(host.client);
+  await routes.fileQueueDiscard({ path: { printer: printerId }, body: { queue_id: queueId } });
 }

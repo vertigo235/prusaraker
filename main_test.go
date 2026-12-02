@@ -13,6 +13,7 @@ import (
 	"github.com/prusa3d/prusa-connect/sdk/deviceapi"
 	"github.com/prusa3d/prusa-connect/sdk/event"
 	"github.com/prusa3d/prusa-connect/sdk/routesapi"
+	"github.com/prusa3d/prusa-connect/sdk/wirerpc"
 )
 
 func TestLaneDataUsesFeederSlotsInStableOrder(t *testing.T) {
@@ -356,6 +357,48 @@ func TestLandedFileRequiresWritableMatchingSize(t *testing.T) {
 	}
 	if err := landedFile(deviceapi.File{Size: 10, ReadOnly: true}, 10, "usb/part.gcode"); err == nil {
 		t.Fatal("accepted a staged read-only file")
+	}
+}
+
+func TestWaitForLandingAllowsTransientReadOnly(t *testing.T) {
+	var calls int
+	m := queueTestModule(t, func(_ context.Context, method wirerpc.Method, _ any) (json.RawMessage, error) {
+		if method != deviceapi.MethodFiles {
+			t.Fatalf("unexpected RPC %s", method)
+		}
+		calls++
+		return queueReply(deviceapi.Listing{
+			Entry: &deviceapi.File{Path: "usb", Folder: true},
+			Items: []deviceapi.File{{Path: "usb/part.gcode", Name: "part.gcode", Size: 4, ReadOnly: calls < 3}},
+			Total: 1,
+		})
+	})
+	job := &uploadJob{deviceID: "p", name: "part.gcode", size: 4}
+
+	if err := m.waitForLandingWithin(context.Background(), job, "usb/part.gcode", 100*time.Millisecond, time.Millisecond); err != nil {
+		t.Fatalf("wait for landing: %v", err)
+	}
+	if calls < 3 {
+		t.Fatalf("landing succeeded after %d listing calls, want at least 3", calls)
+	}
+}
+
+func TestWaitForLandingReportsLastObservationOnTimeout(t *testing.T) {
+	m := queueTestModule(t, func(_ context.Context, method wirerpc.Method, _ any) (json.RawMessage, error) {
+		if method != deviceapi.MethodFiles {
+			t.Fatalf("unexpected RPC %s", method)
+		}
+		return queueReply(deviceapi.Listing{
+			Entry: &deviceapi.File{Path: "usb", Folder: true},
+			Items: []deviceapi.File{{Path: "usb/part.gcode", Name: "part.gcode", Size: 4, ReadOnly: true}},
+			Total: 1,
+		})
+	})
+	job := &uploadJob{deviceID: "p", name: "part.gcode", size: 4}
+
+	err := m.waitForLandingWithin(context.Background(), job, "usb/part.gcode", 5*time.Millisecond, time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "read-only=true") {
+		t.Fatalf("timeout error = %v", err)
 	}
 }
 

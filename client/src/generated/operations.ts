@@ -50,6 +50,7 @@ export interface Operations {
    */
   fileQueueDiscard(
     request: {
+      path: operations["file-queue-discard"]["parameters"]["path"];
       body: NonNullable<operations["file-queue-discard"]["requestBody"]>["content"]["application/json"];
     },
     signal?: AbortSignal,
@@ -62,6 +63,7 @@ export interface Operations {
    */
   fileQueueRecover(
     request: {
+      path: operations["file-queue-recover"]["parameters"]["path"];
       body: NonNullable<operations["file-queue-recover"]["requestBody"]>["content"]["application/json"];
     },
     signal?: AbortSignal,
@@ -74,6 +76,7 @@ export interface Operations {
    */
   fileQueueResume(
     request: {
+      path: operations["file-queue-resume"]["parameters"]["path"];
       body: NonNullable<operations["file-queue-resume"]["requestBody"]>["content"]["application/json"];
     },
     signal?: AbortSignal,

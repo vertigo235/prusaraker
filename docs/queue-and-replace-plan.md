@@ -37,6 +37,8 @@ The target behavior:
 
 - accepted uploads are processed per printer, one at a time
 - the upload response means the job was accepted, not that it landed
+- storage transfers may run while the printer is printing; upload-and-print jobs
+  wait for the current print to finish before starting
 - the destination file is not replaced automatically; an existing file blocks
   the queue until an operator deletes it and resumes
 - failure is visible and is not automatically retried
@@ -216,8 +218,9 @@ With both changes:
 2. The module accepts it and stores it.
 3. The worker picks the oldest queued job.
 4. It requires `usb/<name>` to be absent; an existing file blocks safely.
-5. After manual deletion and resume, it sends/prints with `KeepBoth: false`.
-6. Once the transfer settles/the file is confirmed, the job closes.
+5. It sends with `KeepBoth: false`, even while another print is active.
+6. Once the transfer settles/the file is confirmed, an upload-only job closes;
+   an upload-and-print job waits for printer idle before starting.
 7. The next job starts.
 
 ## Explicit non-goals
@@ -228,7 +231,7 @@ With both changes:
 - No cancellation UI.
 - No built-in progress/queue display in Orca.
 - No durable restart recovery.
-- No broad UI; only the small queue status/recovery routes.
+- No Orca-side queue UI; the module's small queue tab exposes status and safe recovery actions.
 
 ## Risks
 
