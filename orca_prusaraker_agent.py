@@ -5,7 +5,7 @@
 # name = "PrusaRaker Printer Agent"
 # description = "Connects OrcaSlicer to PrusaRaker through the full Moonraker host URL."
 # author = "vertigo235"
-# version = "0.2.0"
+# version = "0.2.1"
 # ///
 """Python printer agent for the PrusaRaker Moonraker-compatible module."""
 
@@ -18,6 +18,7 @@ import re
 import shutil
 import ssl
 import tempfile
+import time
 import threading
 import urllib.error
 import urllib.parse
@@ -41,6 +42,8 @@ MAX_LANE_INDEX = 30
 # this extension's queue at the printer when queue_print is on/auto.
 QUEUE_EXTENSION_URL_PREFIX = "/api/v1/modules/com.github.aux.prusa3d.simple-queue"
 QUEUE_MODE_VALUES = ("auto", "on", "off")
+QUEUE_UPLOAD_TIMEOUT_SECONDS = 24 * 60 * 60
+QUEUE_POLL_SECONDS = 2
 
 
 class UploadCancelled(Exception):
@@ -88,7 +91,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         return orca.printer_agent.AgentInfo(
             "prusaraker",
             "PrusaRaker",
-            "0.2.0",
+            "0.2.1",
             "Moonraker-compatible Prusa Connect printer agent",
         )
 
@@ -414,6 +417,30 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         route = f"{QUEUE_EXTENSION_URL_PREFIX}/printers/{urllib.parse.quote(printer_id, safe='')}/entries"
         self._json_request("POST", route, connect_base, api_key, ca_file, {"path": "usb/" + filename})
 
+    def _wait_for_upload(self, base_url, api_key, ca_file, queue_id, cancel_fn=None, guard_fn=None, update_fn=None, sleep_fn=time.sleep):
+        """Waits until PrusaRaker has landed or rejected the upload."""
+        deadline = time.monotonic() + QUEUE_UPLOAD_TIMEOUT_SECONDS
+        while True:
+            if cancel_fn and cancel_fn():
+                raise UploadCancelled()
+            if guard_fn and not guard_fn():
+                raise StaleConnection()
+            response = self._json_request("GET", "/server/files/queue", base_url, api_key, ca_file)
+            result = response.get("result", {}) if isinstance(response, dict) else {}
+            jobs = result.get("jobs", []) if isinstance(result, dict) else []
+            job = next((item for item in jobs if item.get("queue_id") == queue_id), None)
+            if job is None:
+                if result.get("recovery_required") or result.get("blocked"):
+                    raise RuntimeError("upload queue became blocked before the file was confirmed on the printer")
+                return
+            if job.get("status") == "failed":
+                raise RuntimeError("upload failed: " + str(job.get("error") or "the printer rejected the file"))
+            if update_fn:
+                update_fn(1, 0, "Uploading to printer...")
+            if time.monotonic() >= deadline:
+                raise RuntimeError("timed out waiting for the file to reach the printer")
+            sleep_fn(QUEUE_POLL_SECONDS)
+
     def _upload_and_queue(self, params, source, name, generation, dev_id, base_url, api_key, ca_file, cancel_fn, guard, update_fn, mode):
         try:
             connect_base, printer_id = self._queue_target()
@@ -428,10 +455,14 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         extension = ".bgcode" if str(name).lower().endswith(".bgcode") else ".gcode"
         filename = _safe_upload_name(name, extension) or ("print" + extension)
         response = self._upload_multipart(source, name, False, cancel_fn, guard, base_url, api_key, ca_file)
+        queue_id = response.get("queue_id") if isinstance(response, dict) else None
+        if not queue_id:
+            raise RuntimeError("upload was accepted without a queue ID; it cannot be handed to the print queue safely")
+        self._wait_for_upload(base_url, api_key, ca_file, queue_id, cancel_fn, guard, update_fn)
         try:
             self._add_to_queue(connect_base, printer_id, api_key, ca_file, filename, cancel_fn)
         except Exception as error:
-            raise RuntimeError("file uploaded but could not be added to the queue: " + str(error)) from error
+            raise RuntimeError("file reached the printer but could not be added to the queue: " + str(error)) from error
         return response
 
     def _url(self, base_url, route):

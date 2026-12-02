@@ -105,7 +105,7 @@ Install the release with the Prusa Connect binary while the server is stopped
 (or through the module-install API):
 
 ```sh
-prusa-connect module add github.com/vertigo235/prusaraker@0.3.4 \
+prusa-connect module add github.com/vertigo235/prusaraker@0.3.5 \
   -from /apps/prusaraker/dist -approve
 ```
 
@@ -143,7 +143,9 @@ The Python agent reads optional plugin config values (its `get_config()` JSON):
 
 - `queue_print` — `"auto"` (default), `"on"`, or `"off"`. When uploading with
   "upload and print", the file is landed on the printer and handed to the
-  `simple-queue` extension instead of starting immediately.
+  `simple-queue` extension instead of starting immediately. It waits for the
+  native upload queue to confirm the file has landed before adding the printer
+  path to `simple-queue`.
   - `"off"` — never touch the queue extension; behaves exactly as before
     (direct print start).
   - `"on"` — require the extension. If it is absent, unreachable, or the file

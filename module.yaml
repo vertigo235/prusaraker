@@ -3,7 +3,7 @@ title: Prusaraker
 summary: Exposes Prusa Connect printers through a Moonraker-compatible endpoint for OrcaSlicer.
 codeowner: vertigo235
 kind: sink
-version: 0.3.4
+version: 0.3.5
 license: OCL v1.1 + Micro v1 + NoSaaS v1 + SWAtt v1
 contract_major: 1
 openapi: openapi.json

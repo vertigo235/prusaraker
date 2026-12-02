@@ -189,24 +189,44 @@ class QueueHandoffBehaviorTests(unittest.TestCase):
     def test_landed_upload_that_fails_add_raises_landed_message(self):
         agent = self._agent({"connect_base_url": "http://127.0.0.1:8090", "queue_printer_id": "79869dff-1e69-4cc1-ba47-290a07b601b5"})
         agent._queue_available = lambda *a, **k: True
-        agent._upload_multipart = lambda *a, **k: {}
+        agent._upload_multipart = lambda *a, **k: {"queue_id": "q-1"}
+        agent._wait_for_upload = lambda *a, **k: None
         def bad(*a, **k):
             raise RuntimeError("HTTP 409 from Prusa Connect")
         agent._add_to_queue = bad
         with self.assertRaises(RuntimeError) as ctx:
             agent._upload_and_queue(None, "/tmp/x.bgcode", "x", 1, "d", "http://127.0.0.1:9", "key", None, None, None, None, "on")
-        self.assertIn("file uploaded but could not be added to the queue", str(ctx.exception))
+        self.assertIn("file reached the printer but could not be added to the queue", str(ctx.exception))
 
     def test_queued_path_performs_one_upload(self):
         agent = self._agent({"connect_base_url": "http://127.0.0.1:8090", "queue_printer_id": "79869dff-1e69-4cc1-ba47-290a07b601b5"})
         agent._queue_available = lambda *a, **k: True
-        calls = {"upload": 0, "add": 0}
-        agent._upload_multipart = lambda *a, **k: calls.__setitem__("upload", calls["upload"] + 1) or {}
+        calls = {"upload": 0, "wait": 0, "add": 0}
+        agent._upload_multipart = lambda *a, **k: calls.__setitem__("upload", calls["upload"] + 1) or {"queue_id": "q-1"}
+        agent._wait_for_upload = lambda *a, **k: calls.__setitem__("wait", calls["wait"] + 1)
         def add(*a, **k):
             calls["add"] += 1
         agent._add_to_queue = add
         agent._upload_and_queue(None, "/tmp/x.bgcode", "x", 1, "d", "http://127.0.0.1:9", "key", None, None, None, None, "on")
-        self.assertEqual(calls, {"upload": 1, "add": 1})
+        self.assertEqual(calls, {"upload": 1, "wait": 1, "add": 1})
+
+    def test_wait_for_upload_waits_until_queue_job_disappears(self):
+        agent = self._agent({})
+        responses = iter([
+            {"result": {"jobs": [{"queue_id": "q-1", "status": "processing"}]}},
+            {"result": {"jobs": []}},
+        ])
+        agent._json_request = lambda *a, **k: next(responses)
+        sleeps = []
+        agent._wait_for_upload("http://127.0.0.1:8090", "key", None, "q-1", sleep_fn=sleeps.append)
+        self.assertEqual(sleeps, [self.agent_module.QUEUE_POLL_SECONDS])
+
+    def test_wait_for_upload_rejects_failed_queue_job(self):
+        agent = self._agent({})
+        agent._json_request = lambda *a, **k: {"result": {"jobs": [{"queue_id": "q-1", "status": "failed", "error": "bad file"}]}}
+        with self.assertRaises(RuntimeError) as ctx:
+            agent._wait_for_upload("http://127.0.0.1:8090", "key", None, "q-1", sleep_fn=lambda _: None)
+        self.assertIn("bad file", str(ctx.exception))
 
     def test_printer_id_rejects_dot_segments(self):
         for bad in (".", "..", "a..b"):
