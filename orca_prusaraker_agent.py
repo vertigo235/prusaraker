@@ -5,7 +5,7 @@
 # name = "PrusaRaker Printer Agent"
 # description = "Connects OrcaSlicer to PrusaRaker through the full Moonraker host URL."
 # author = "vertigo235"
-# version = "0.1.0"
+# version = "0.2.0"
 # ///
 """Python printer agent for the PrusaRaker Moonraker-compatible module."""
 
@@ -37,6 +37,10 @@ CONNECT_FAILED = -2
 CONNECT_LOST = 2
 # Orca's current Bambu-shaped parser uses signed 32-bit masks.
 MAX_LANE_INDEX = 30
+# The extension that owns queue-aware printing. Uploaded files are added to
+# this extension's queue at the printer when queue_print is on/auto.
+QUEUE_EXTENSION_URL_PREFIX = "/api/v1/modules/com.github.aux.prusa3d.simple-queue"
+QUEUE_MODE_VALUES = ("auto", "on", "off")
 
 
 class UploadCancelled(Exception):
@@ -84,7 +88,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         return orca.printer_agent.AgentInfo(
             "prusaraker",
             "PrusaRaker",
-            "0.1.0",
+            "0.2.0",
             "Moonraker-compatible Prusa Connect printer agent",
         )
 
@@ -366,6 +370,66 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         except Exception:
             return {}
 
+    def _queue_print_mode(self):
+        mode = str(self._read_config().get("queue_print", "auto") or "auto").strip().lower()
+        return mode if mode in QUEUE_MODE_VALUES else "auto"
+
+    def _queue_target(self):
+        """Returns (connect_base_url, printer_id) for the queue handoff.
+
+        Raises ValueError when the configuration is unusable.
+        """
+        config = self._read_config()
+        connect_base = config.get("connect_base_url", "")
+        if not isinstance(connect_base, str) or not connect_base.strip():
+            raise ValueError("queue printing requires connect_base_url (the Prusa Connect base URL)")
+        try:
+            validated = _validate_base_url(connect_base.strip())
+        except ValueError as error:
+            raise ValueError("connect_base_url is not a valid HTTP(S) URL: " + str(error)) from error
+        printer_id = config.get("queue_printer_id", "")
+        printer_id_value = printer_id.strip() if isinstance(printer_id, str) else ""
+        if not isinstance(printer_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", printer_id_value) or ".." in printer_id_value:
+            raise ValueError("queue printing requires a valid queue_printer_id (the printer GUID as Prusa Connect names it)")
+        return validated, printer_id_value
+
+    def _queue_available(self, connect_base, printer_id, api_key, ca_file, cancel_fn=None):
+        """Probes whether the queue extension is installed and reachable."""
+        if cancel_fn and cancel_fn():
+            raise UploadCancelled()
+        try:
+            self._json_request("GET", QUEUE_EXTENSION_URL_PREFIX + "/queues/summary", connect_base, api_key, ca_file)
+        except Exception:
+            return False
+        if cancel_fn and cancel_fn():
+            raise UploadCancelled()
+        return True
+
+    def _add_to_queue(self, connect_base, printer_id, api_key, ca_file, filename):
+        """Adds the landed file on the printer to the queue extension."""
+        route = f"{QUEUE_EXTENSION_URL_PREFIX}/printers/{urllib.parse.quote(printer_id, safe='')}/entries"
+        self._json_request("POST", route, connect_base, api_key, ca_file, {"path": "usb/" + filename})
+
+    def _upload_and_queue(self, params, source, name, generation, dev_id, base_url, api_key, ca_file, cancel_fn, guard, update_fn, mode):
+        try:
+            connect_base, printer_id = self._queue_target()
+        except Exception as error:
+            if mode == "on":
+                raise RuntimeError(str(error)) from error
+            return None  # auto mode: caller falls back to direct printing
+        if not self._queue_available(connect_base, printer_id, api_key, ca_file, cancel_fn):
+            if mode == "on":
+                raise RuntimeError("the queue extension is not available at " + connect_base + "; set queue_print=off to disable queueing")
+            return None  # auto mode: caller falls back to direct printing
+        extension = ".bgcode" if str(name).lower().endswith(".bgcode") else ".gcode"
+        filename = _safe_upload_name(name, extension) or ("print" + extension)
+        response = self._upload_multipart(source, name, False, cancel_fn, guard, base_url, api_key, ca_file)
+        try:
+            self._add_to_queue(connect_base, printer_id, api_key, ca_file, filename)
+        except Exception as error:
+            raise RuntimeError("file uploaded but could not be added to the queue: " + str(error)) from error
+        return response
+
     def _url(self, base_url, route):
         if not base_url:
             raise RuntimeError("PrusaRaker is not connected")
@@ -625,6 +689,13 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
                 update_fn(0, 0, "Preparing...")
                 update_fn(1, 0, "Uploading G-code...")
             guard = lambda: self._connection_snapshot(dev_id)[0] == generation
+            queued = None
+            if start and self._queue_print_mode() != "off":
+                queued = self._upload_and_queue(params, source, name, generation, dev_id, base_url, api_key, ca_file, cancel_fn, guard, update_fn, self._queue_print_mode())
+            if queued is not None:
+                if update_fn:
+                    update_fn(6, 100, "Print queued")
+                return SUCCESS
             response = self._upload_multipart(source, name, start, cancel_fn, guard, base_url, api_key, ca_file)
             if update_fn:
                 update_fn(6, 100, "Print queued" if start else "File uploaded")

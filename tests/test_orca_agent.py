@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import pathlib
 import sys
 import types
@@ -79,3 +80,150 @@ class AgentHelpersTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QueueHandoffTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.agent_module = load_agent()
+
+    def _agent(self, config=None):
+        agent = object.__new__(self.agent_module.PrusaRakerAgent)
+        cfg = config if config is not None else {}
+        agent.get_config = lambda: json.dumps(cfg)
+        return agent
+
+    def test_queue_mode_defaults_to_auto(self):
+        self.assertEqual(self._agent()._queue_print_mode(), "auto")
+
+    def test_queue_mode_honors_off(self):
+        self.assertEqual(self._agent({"queue_print": "off"})._queue_print_mode(), "off")
+
+    def test_queue_mode_unknown_values_fall_back_to_auto(self):
+        self.assertEqual(self._agent({"queue_print": "maybe"})._queue_print_mode(), "auto")
+
+    def test_queue_target_requires_connect_base_url(self):
+        agent = self._agent({"queue_printer_id": "79869dff-1e69-4cc1-ba47-290a07b601b5"})
+        with self.assertRaises(ValueError):
+            agent._queue_target()
+
+    def test_queue_target_requires_printer_id(self):
+        agent = self._agent({"connect_base_url": "http://127.0.0.1:8090"})
+        with self.assertRaises(ValueError):
+            agent._queue_target()
+
+    def test_queue_target_rejects_invalid_url(self):
+        agent = self._agent({"connect_base_url": "http://user:pass@127.0.0.1:8090", "queue_printer_id": "79869dff-1e69-4cc1-ba47-290a07b601b5"})
+        with self.assertRaises(ValueError):
+            agent._queue_target()
+
+    def test_queue_target_returns_validated_base_and_id(self):
+        agent = self._agent({"connect_base_url": "http://127.0.0.1:8090/", "queue_printer_id": "79869dff-1e69-4cc1-ba47-290a07b601b5"})
+        base, printer_id = agent._queue_target()
+        self.assertEqual(base, "http://127.0.0.1:8090")
+        self.assertEqual(printer_id, "79869dff-1e69-4cc1-ba47-290a07b601b5")
+
+    def test_add_to_queue_builds_route_for_target_printer(self):
+        agent = self._agent({})
+        seen = {}
+
+        def fake_json_request(method, route, base_url, api_key, ca_file, body=None):
+            seen["method"] = method
+            seen["route"] = route
+            seen["base_url"] = base_url
+            seen["body"] = body
+            return {}
+
+        agent._json_request = fake_json_request
+        agent._add_to_queue("http://127.0.0.1:8090", "79869dff-1e69-4cc1-ba47-290a07b601b5", "key", None, "benchy.bgcode")
+        self.assertEqual(seen["method"], "POST")
+        self.assertEqual(
+            seen["route"],
+            "/api/v1/modules/com.github.aux.prusa3d.simple-queue/printers/79869dff-1e69-4cc1-ba47-290a07b601b5/entries",
+        )
+        self.assertEqual(seen["body"], {"path": "usb/benchy.bgcode"})
+
+    def test_queue_target_rejects_unsafe_printer_id(self):
+        agent = self._agent({
+            "connect_base_url": "http://127.0.0.1:8090",
+            "queue_printer_id": "evil id/../../x",
+        })
+        with self.assertRaises(ValueError):
+            agent._queue_target()
+
+class QueueHandoffBehaviorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.agent_module = load_agent()
+
+    def _agent(self, config=None):
+        agent = object.__new__(self.agent_module.PrusaRakerAgent)
+        cfg = config if config is not None else {}
+        agent.get_config = lambda: json.dumps(cfg)
+        return agent
+
+    def test_on_mode_raises_on_missing_config(self):
+        agent = self._agent({})
+        with self.assertRaises(RuntimeError) as ctx:
+            agent._upload_and_queue(None, "/tmp/x.bgcode", "x", 1, "d", "http://127.0.0.1:9", "key", None, None, None, None, "on")
+        self.assertIn("connect_base_url", str(ctx.exception))
+
+    def test_on_mode_raises_on_probe_failure(self):
+        agent = self._agent({"connect_base_url": "http://127.0.0.1:8090", "queue_printer_id": "79869dff-1e69-4cc1-ba47-290a07b601b5"})
+        agent._queue_available = lambda *a, **k: False
+        with self.assertRaises(RuntimeError) as ctx:
+            agent._upload_and_queue(None, "/tmp/x.bgcode", "x", 1, "d", "http://127.0.0.1:9", "key", None, None, None, None, "on")
+        self.assertIn("not available", str(ctx.exception))
+
+    def test_auto_mode_falls_back_on_missing_config(self):
+        agent = self._agent({})
+        result = agent._upload_and_queue(None, "/tmp/x.bgcode", "x", 1, "d", "http://127.0.0.1:9", "key", None, None, None, None, "auto")
+        self.assertIsNone(result)
+
+    def test_auto_mode_falls_back_on_probe_failure(self):
+        agent = self._agent({"connect_base_url": "http://127.0.0.1:8090", "queue_printer_id": "79869dff-1e69-4cc1-ba47-290a07b601b5"})
+        agent._queue_available = lambda *a, **k: False
+        result = agent._upload_and_queue(None, "/tmp/x.bgcode", "x", 1, "d", "http://127.0.0.1:9", "key", None, None, None, None, "auto")
+        self.assertIsNone(result)
+
+    def test_landed_upload_that_fails_add_raises_landed_message(self):
+        agent = self._agent({"connect_base_url": "http://127.0.0.1:8090", "queue_printer_id": "79869dff-1e69-4cc1-ba47-290a07b601b5"})
+        agent._queue_available = lambda *a, **k: True
+        agent._upload_multipart = lambda *a, **k: {}
+        def bad(*a, **k):
+            raise RuntimeError("HTTP 409 from Prusa Connect")
+        agent._add_to_queue = bad
+        with self.assertRaises(RuntimeError) as ctx:
+            agent._upload_and_queue(None, "/tmp/x.bgcode", "x", 1, "d", "http://127.0.0.1:9", "key", None, None, None, None, "on")
+        self.assertIn("file uploaded but could not be added to the queue", str(ctx.exception))
+
+    def test_queued_path_performs_one_upload(self):
+        agent = self._agent({"connect_base_url": "http://127.0.0.1:8090", "queue_printer_id": "79869dff-1e69-4cc1-ba47-290a07b601b5"})
+        agent._queue_available = lambda *a, **k: True
+        calls = {"upload": 0, "add": 0}
+        agent._upload_multipart = lambda *a, **k: calls.__setitem__("upload", calls["upload"] + 1) or {}
+        def add(*a, **k):
+            calls["add"] += 1
+        agent._add_to_queue = add
+        agent._upload_and_queue(None, "/tmp/x.bgcode", "x", 1, "d", "http://127.0.0.1:9", "key", None, None, None, None, "on")
+        self.assertEqual(calls, {"upload": 1, "add": 1})
+
+    def test_printer_id_rejects_dot_segments(self):
+        for bad in (".", "..", "a..b"):
+            agent = self._agent({"connect_base_url": "http://127.0.0.1:8090", "queue_printer_id": bad})
+            with self.assertRaises(ValueError, msg=f"printer id {bad!r} rejected"):
+                agent._queue_target()
+
+    def test_connect_base_url_error_mentions_connect_base_url(self):
+        agent = self._agent({"connect_base_url": "http://user:pass@127.0.0.1:8090", "queue_printer_id": "79869dff-1e69-4cc1-ba47-290a07b601b5"})
+        with self.assertRaises(ValueError) as ctx:
+            agent._queue_target()
+        self.assertIn("connect_base_url", str(ctx.exception))
+        self.assertNotIn("user:pass", str(ctx.exception))
+
+    def test_cancel_during_probe_raises_upload_cancelled(self):
+        agent = self._agent({"connect_base_url": "http://127.0.0.1:8090", "queue_printer_id": "79869dff-1e69-4cc1-ba47-290a07b601b5"})
+        agent._json_request = lambda *a, **k: {}
+        with self.assertRaises(self.agent_module.UploadCancelled):
+            agent._queue_available("http://127.0.0.1:8090", "79869dff-1e69-4cc1-ba47-290a07b601b5", "key", None, lambda: True)
+

@@ -133,6 +133,31 @@ For the local deployment, the plugin requests access to `localhost` and
 http://127.0.0.1:8090/api/v1/modules/com.github.aux.vertigo235.prusaraker/PRINTER_ID
 ```
 
+The Python agent reads optional plugin config values (its `get_config()` JSON):
+
+- `queue_print` — `"auto"` (default), `"on"`, or `"off"`. When uploading with
+  "upload and print", the file is landed on the printer and handed to the
+  `simple-queue` extension instead of starting immediately.
+  - `"off"` — never touch the queue extension; behaves exactly as before
+    (direct print start).
+  - `"on"` — require the extension. If it is absent, unreachable, or the file
+    cannot be added to the queue, the operation fails with an error; nothing
+    is started.
+  - `"auto"` — try the extension, and fall back to direct print start if it
+    is absent or unreachable. Use this when the deployment may not have the
+    extension installed.
+- `connect_base_url` — the Prusa Connect base URL the queue extension is
+  served from (e.g. `http://127.0.0.1:8090`). Required when `queue_print` is
+  not `"off"`.
+- `queue_printer_id` — the printer's GUID as Prusa Connect names it (the same
+  id the direct module URL embeds). Required when `queue_print` is not
+  `"off"`.
+
+The queue extension receives the file under `usb/<name>`, which is how files
+landed from the upload route are addressed. A rejected upload (e.g. access
+denied) never reaches the queue; the upload endpoint still validates and
+queues internally. Upload-only sends (`start=false`) never touch the queue.
+
 The Python agent is currently a prototype and needs live Orca testing before
 replacing the proxy in production. Give every printer a distinct hostname or
 port. Orca identifies devices by host and port, not by the URL path; if the
