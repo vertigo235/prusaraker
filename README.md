@@ -19,11 +19,12 @@ that prusaraker accepted the staged file, not that it has landed yet. The queue
 serializes transfers, waits for Connect transfer settlement, confirms the
 destination before starting the next file, and waits for queued prints to
 appear in Connect's job state and settle successfully (`JobFinished`) before
-the next queued file starts. xBuddy may report a matching landed-size file as
-read-only while staging completes; landing confirmation polls for up to two
-minutes without resending the transfer. Storage transfers are allowed while a
-printer is printing; an upload-and-print job waits for the current print to
-finish before starting its own print. Inspect a queue with `GET /{printer}/server/files/queue`.
+the next queued file starts. xBuddy may report a complete file as read-only
+while the printer's print-preview or end-of-print screen has it open; that is a
+successful upload. Upload-only jobs complete on the exact-size file, while an
+upload-and-print job waits for the file to become writable before starting.
+Storage transfers are allowed while a printer is printing; an upload-and-print
+job also waits for the current print to finish. Inspect a queue with `GET /{printer}/server/files/queue`.
 
 Uploads never create `[1]` copies and never delete an existing printer file
 behind Connect's transfer reservation. If the destination already exists, the
@@ -104,7 +105,7 @@ Install the release with the Prusa Connect binary while the server is stopped
 (or through the module-install API):
 
 ```sh
-prusa-connect module add github.com/vertigo235/prusaraker@0.3.2 \
+prusa-connect module add github.com/vertigo235/prusaraker@0.3.3 \
   -from /apps/prusaraker/dist -approve
 ```
 

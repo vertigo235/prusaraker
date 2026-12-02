@@ -360,7 +360,25 @@ func TestLandedFileRequiresWritableMatchingSize(t *testing.T) {
 	}
 }
 
-func TestWaitForLandingAllowsTransientReadOnly(t *testing.T) {
+func TestWaitForLandingAcceptsCompleteReadOnly(t *testing.T) {
+	m := queueTestModule(t, func(_ context.Context, method wirerpc.Method, _ any) (json.RawMessage, error) {
+		if method != deviceapi.MethodFiles {
+			t.Fatalf("unexpected RPC %s", method)
+		}
+		return queueReply(deviceapi.Listing{
+			Entry: &deviceapi.File{Path: "usb", Folder: true},
+			Items: []deviceapi.File{{Path: "usb/part.gcode", Name: "part.gcode", Size: 4, ReadOnly: true}},
+			Total: 1,
+		})
+	})
+	job := &uploadJob{deviceID: "p", name: "part.gcode", size: 4}
+
+	if err := m.waitForLandingWithin(context.Background(), job, "usb/part.gcode", 100*time.Millisecond, time.Millisecond, false); err != nil {
+		t.Fatalf("staged upload was rejected: %v", err)
+	}
+}
+
+func TestWaitForWritableLandingWaitsForPreview(t *testing.T) {
 	var calls int
 	m := queueTestModule(t, func(_ context.Context, method wirerpc.Method, _ any) (json.RawMessage, error) {
 		if method != deviceapi.MethodFiles {
@@ -375,15 +393,15 @@ func TestWaitForLandingAllowsTransientReadOnly(t *testing.T) {
 	})
 	job := &uploadJob{deviceID: "p", name: "part.gcode", size: 4}
 
-	if err := m.waitForLandingWithin(context.Background(), job, "usb/part.gcode", 100*time.Millisecond, time.Millisecond); err != nil {
-		t.Fatalf("wait for landing: %v", err)
+	if err := m.waitForLandingWithin(context.Background(), job, "usb/part.gcode", 100*time.Millisecond, time.Millisecond, true); err != nil {
+		t.Fatalf("wait for writable landing: %v", err)
 	}
 	if calls < 3 {
-		t.Fatalf("landing succeeded after %d listing calls, want at least 3", calls)
+		t.Fatalf("print readiness succeeded after %d listing calls, want at least 3", calls)
 	}
 }
 
-func TestWaitForLandingReportsLastObservationOnTimeout(t *testing.T) {
+func TestWaitForWritableLandingReportsLastObservationOnTimeout(t *testing.T) {
 	m := queueTestModule(t, func(_ context.Context, method wirerpc.Method, _ any) (json.RawMessage, error) {
 		if method != deviceapi.MethodFiles {
 			t.Fatalf("unexpected RPC %s", method)
@@ -396,7 +414,7 @@ func TestWaitForLandingReportsLastObservationOnTimeout(t *testing.T) {
 	})
 	job := &uploadJob{deviceID: "p", name: "part.gcode", size: 4}
 
-	err := m.waitForLandingWithin(context.Background(), job, "usb/part.gcode", 5*time.Millisecond, time.Millisecond)
+	err := m.waitForLandingWithin(context.Background(), job, "usb/part.gcode", 5*time.Millisecond, time.Millisecond, true)
 	if err == nil || !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "read-only=true") {
 		t.Fatalf("timeout error = %v", err)
 	}

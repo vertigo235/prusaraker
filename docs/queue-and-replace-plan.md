@@ -37,8 +37,9 @@ The target behavior:
 
 - accepted uploads are processed per printer, one at a time
 - the upload response means the job was accepted, not that it landed
-- storage transfers may run while the printer is printing; upload-and-print jobs
-  wait for the current print to finish before starting
+- storage transfers may run while the printer is printing
+- a complete read-only xBuddy file counts as an uploaded file; upload-and-print
+  jobs wait for the preview/end screen to release it before starting
 - the destination file is not replaced automatically; an existing file blocks
   the queue until an operator deletes it and resumes
 - failure is visible and is not automatically retried
@@ -219,8 +220,9 @@ With both changes:
 3. The worker picks the oldest queued job.
 4. It requires `usb/<name>` to be absent; an existing file blocks safely.
 5. It sends with `KeepBoth: false`, even while another print is active.
-6. Once the transfer settles/the file is confirmed, an upload-only job closes;
-   an upload-and-print job waits for printer idle before starting.
+6. Once the transfer settles and the exact-size file is present, an upload-only
+   job closes; an upload-and-print job waits for a writable file and printer
+   idle before starting.
 7. The next job starts.
 
 ## Explicit non-goals

@@ -244,7 +244,7 @@ export interface paths {
         put?: never;
         /**
          * Queue an upload and optionally start a print
-         * @description Accepts Moonraker's multipart file upload with root and print fields. The response acknowledges the module queue; the file is transferred later.
+         * @description Accepts Moonraker's multipart file upload with root and print fields. The response acknowledges the module queue; storage transfer may proceed while the printer is printing, and an upload-and-print job waits for the current print before starting.
          */
         post: operations["file-upload"];
         delete?: never;

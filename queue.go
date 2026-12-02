@@ -1042,6 +1042,9 @@ func (m *module) startAndWaitPrint(job *uploadJob, target string) error {
 	if err := m.waitForPrinterIdle(ctx, job.deviceID); err != nil {
 		return fmt.Errorf("wait for printer before print: %w", err)
 	}
+	if err := m.waitForWritableLanding(ctx, job, target); err != nil {
+		return err
+	}
 	coverageID, err := m.events.waitCoverage(ctx)
 	if err != nil {
 		return fmt.Errorf("wait for event coverage: %w", err)
@@ -1415,10 +1418,14 @@ type transferOutcome struct {
 }
 
 func (m *module) waitForLanding(ctx context.Context, job *uploadJob, target string) error {
-	return m.waitForLandingWithin(ctx, job, target, landingConfirmTimeout, landingRetryDelay)
+	return m.waitForLandingWithin(ctx, job, target, landingConfirmTimeout, landingRetryDelay, false)
 }
 
-func (m *module) waitForLandingWithin(ctx context.Context, job *uploadJob, target string, timeout, retryDelay time.Duration) error {
+func (m *module) waitForWritableLanding(ctx context.Context, job *uploadJob, target string) error {
+	return m.waitForLandingWithin(ctx, job, target, printTimeout, landingRetryDelay, true)
+}
+
+func (m *module) waitForLandingWithin(ctx context.Context, job *uploadJob, target string, timeout, retryDelay time.Duration, requireWritable bool) error {
 	deadline, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -1430,9 +1437,12 @@ func (m *module) waitForLandingWithin(ctx context.Context, job *uploadJob, targe
 		} else if found {
 			if err := landedFile(file, job.size, target); err == nil {
 				return nil
+			} else if !requireWritable && !file.Folder && file.Size == job.size {
+				// xBuddy reports a complete file as read-only while its print
+				// preview or end-of-print screen still has it open. That is a
+				// successful upload, but it is not ready to print yet.
+				return nil
 			} else if file.ReadOnly {
-				// xBuddy can report a matching file as read-only while it is
-				// still moving out of its staging area.
 				lastObservation = fmt.Sprintf("printer reports size %d and read-only=true", file.Size)
 			} else {
 				return err
@@ -1447,6 +1457,9 @@ func (m *module) waitForLandingWithin(ctx context.Context, job *uploadJob, targe
 		case <-deadline.Done():
 			if ctx.Err() != nil {
 				return fmt.Errorf("wait for %s to land: %w", target, ctx.Err())
+			}
+			if requireWritable {
+				return fmt.Errorf("wait for %s to become writable: timed out after %s (%s)", target, timeout, lastObservation)
 			}
 			return fmt.Errorf("confirm %s after transfer: timed out after %s (%s)", target, timeout, lastObservation)
 		}
