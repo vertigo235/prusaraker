@@ -32,7 +32,7 @@ import (
 
 const (
 	name    = "prusaraker"
-	release = extension.Version("0.3.3")
+	release = extension.Version("0.3.4")
 )
 
 //go:embed openapi.json
