@@ -47,3 +47,17 @@ platforms:
   - darwin_amd64
   - darwin_arm64
   - windows_amd64
+
+ui:
+  # The built bundle, relative to the bundle root.
+  entry: ui/index.js
+  # The range of @prusa/connect-ui this bundle was built against.
+  library: ">=0.1.0 <1.0.0"
+  contributes:
+    # "Upload queue" distinguishes this from the simple-queue "Queue" tab.
+    device_tab:
+      - id: upload-queue
+        title: Upload queue
+    device_card:
+      - id: upload-queue
+        title: Upload queue

@@ -1,0 +1,16 @@
+{
+  "extends": "@prusa/frontend-standards/tsconfig.json",
+  "compilerOptions": {
+    "types": ["svelte", "vite/client", "node"],
+    // The linked package is read from its sources, so this module
+    // type-checks against the library in this checkout rather than against a
+    // `dist/` somebody has to build first.
+    "paths": {
+      "@prusa/connect": ["../../prusa-connect/packages/typescript/src/index.ts"],
+      "@prusa/connect-ui": ["../../prusa-connect/packages/svelte/src/index.ts"],
+      "@prusa/connect-ui/build": ["../../prusa-connect/packages/svelte/build/module.ts"],
+      "@prusa/connect-ui/*": ["../../prusa-connect/packages/svelte/src/*/index.ts"]
+    }
+  },
+  "include": ["src", "*.config.ts", "*.config.js"]
+}

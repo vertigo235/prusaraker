@@ -1,0 +1,352 @@
+{
+  "info": {
+    "title": "prusaraker",
+    "version": "0.3.0",
+    "description": "Moonraker-compatible routes for one Prusa Connect printer. Paths are relative to the module mount."
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/printer/gcode/script": {
+      "post": {
+        "operationId": "gcode-script",
+        "summary": "Run a printer command",
+        "description": "Runs a bounded G-code script or the PAUSE, RESUME, and CANCEL_PRINT commands.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Command result."
+          }
+        }
+      }
+    },
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/printer/objects/list": {
+      "get": {
+        "operationId": "object-list",
+        "summary": "List printer objects",
+        "description": "Lists the Moonraker objects this adapter can report.",
+        "responses": {
+          "200": {
+            "description": "Object names."
+          }
+        }
+      }
+    },
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/printer/objects/query": {
+      "get": {
+        "operationId": "object-query",
+        "summary": "Query printer objects",
+        "description": "Returns Moonraker-shaped status objects mapped from the Connect state tree.",
+        "responses": {
+          "200": {
+            "description": "Object status."
+          }
+        }
+      }
+    },
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/printer/print/start": {
+      "post": {
+        "operationId": "print-start",
+        "summary": "Start a printer file",
+        "description": "Starts a file already transferred to the printer.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Print start result."
+          }
+        }
+      }
+    },
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/server/database/item": {
+      "get": {
+        "operationId": "database-item",
+        "summary": "Read Moonraker lane data",
+        "description": "Returns lane_data generated from the printer's FFF feeder slots and materials.",
+        "responses": {
+          "200": {
+            "description": "Lane data."
+          }
+        }
+      }
+    },
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/server/files/directory": {
+      "get": {
+        "operationId": "file-directory",
+        "summary": "Read print storage information",
+        "description": "Returns a minimal directory response with available storage information.",
+        "responses": {
+          "200": {
+            "description": "Directory information."
+          }
+        }
+      }
+    },
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/server/files/queue": {
+      "get": {
+        "operationId": "file-queue-status",
+        "summary": "Read the upload queue",
+        "description": "Returns queued, processing, and failed uploads, blocked state, and recovery_required for an unresolved printer operation (even with an empty queue).",
+        "responses": {
+          "200": {
+            "description": "Queue status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "result"
+                  ],
+                  "properties": {
+                    "result": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "recovery_required",
+                        "blocked",
+                        "bytes",
+                        "max_bytes",
+                        "jobs"
+                      ],
+                      "properties": {
+                        "recovery_required": {
+                          "type": "boolean"
+                        },
+                        "blocked": {
+                          "type": "boolean"
+                        },
+                        "bytes": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "max_bytes": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "jobs": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "queue_id",
+                              "name",
+                              "status",
+                              "position"
+                            ],
+                            "properties": {
+                              "queue_id": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "name": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "status": {
+                                "type": "string",
+                                "enum": [
+                                  "queued",
+                                  "processing",
+                                  "failed"
+                                ]
+                              },
+                              "position": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "error": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "printer",
+            "in": "path",
+            "required": true,
+            "description": "The printer to read the queue of.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/server/files/queue/discard": {
+      "post": {
+        "operationId": "file-queue-discard",
+        "summary": "Discard a blocked queue job",
+        "description": "Drops the failed head and staged source, not its printer-side operation. An unresolved operation retains a printer fence and blocks the tail until explicit recovery, then resume. Discard is not cancellation.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "queue_id"
+                ],
+                "properties": {
+                  "queue_id": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Queue job discarded; inspect recovery_required before resuming."
+          },
+          "409": {
+            "description": "Not the blocked head."
+          }
+        }
+      }
+    },
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/server/files/queue/recover": {
+      "post": {
+        "operationId": "file-queue-recover",
+        "summary": "Recover an unresolved printer operation",
+        "description": "Operator override after physically inspecting the printer. Requires two idle Jobs snapshots, unchanged activity/generation, and a completed unresolved dispatch. It cannot cancel a delayed command or recover an in-flight RPC. A discarded head's tail must still be resumed explicitly. Raw M24 also needs this override because it returns no command ID.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "confirm_idle"
+                ],
+                "properties": {
+                  "confirm_idle": {
+                    "type": "boolean",
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Printer fence recovered; no command was resent."
+          },
+          "409": {
+            "description": "Printer active, state changed, or no completed unresolved dispatch."
+          }
+        }
+      }
+    },
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/server/files/queue/resume": {
+      "post": {
+        "operationId": "file-queue-resume",
+        "summary": "Resume a blocked upload queue",
+        "description": "Reconciles the blocked head using recorded transfer or command/printer/destination/job identity. Only pre-transfer destination conflicts should be resolved by manual deletion. After a failure, a transferred upload that has not started printing is discard-only: discard and re-upload rather than trusting a reused path. Unknown outcomes stay blocked.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "queue_id"
+                ],
+                "properties": {
+                  "queue_id": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Queue resumed."
+          },
+          "409": {
+            "description": "Not the blocked head, unsafe resume, or printer recovery required."
+          }
+        }
+      }
+    },
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/server/files/roots": {
+      "get": {
+        "operationId": "file-roots",
+        "summary": "List writable print roots",
+        "description": "Returns the single writable Moonraker gcodes root used by this adapter.",
+        "responses": {
+          "200": {
+            "description": "Writable roots."
+          }
+        }
+      }
+    },
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/server/files/upload": {
+      "post": {
+        "operationId": "file-upload",
+        "summary": "Queue an upload and optionally start a print",
+        "description": "Accepts Moonraker's multipart file upload with root and print fields. The response acknowledges the module queue; the file is transferred later.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Upload queued."
+          }
+        }
+      }
+    },
+    "/api/v1/modules/com.github.aux.vertigo235.prusaraker/{printer}/server/info": {
+      "get": {
+        "operationId": "server-info",
+        "summary": "Read Moonraker server information",
+        "description": "Returns the Moonraker server envelope and the printer's current readiness state.",
+        "responses": {
+          "200": {
+            "description": "Server information."
+          }
+        }
+      }
+    }
+  }
+}

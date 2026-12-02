@@ -1,0 +1,32 @@
+# This package alone. Every JavaScript package in this tree is its own pnpm
+# project.
+packages:
+  - .
+
+# Dependencies must have been public for 3 days before pnpm resolves them,
+# the same window the other JavaScript packages in this tree set.
+minimumReleaseAge: 4320
+
+# Written versions stay exact.
+savePrefix: ''
+
+# One dependency comes with a build script: esbuild, which Vite brings. Its
+# script only fetches the binary the package already carries for this
+# platform, so it is named and refused. pnpm 11 refuses every dependency
+# script that allowBuilds does not name.
+allowBuilds:
+  esbuild: false
+
+# Refuse to run a script when node_modules has drifted from the lockfile,
+# instead of failing later with a confusing error.
+verifyDepsBeforeRun: error
+
+# package.json names the package by version. It comes from this tree: the SDK
+# linked, so the package is type-checked against what the server runs.
+overrides:
+  '@prusa/connect': 'link:../../prusa-connect/packages/typescript'
+
+# The peers are dev dependencies here already. Left on, pnpm would also try to
+# fetch @prusa/connect from the public registry, where nothing publishes it
+# before the release workflow does.
+autoInstallPeers: false
