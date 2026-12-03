@@ -1,7 +1,7 @@
 .PHONY: test build build-proxy release clean release-checksums
 
 GO ?= go
-VERSION ?= 0.3.5
+VERSION ?= 0.3.6
 
 # The release directory is dist/: the built bundle (ui/dist), the module and
 # the proxy binary, and checksums.txt over all of it — the layout

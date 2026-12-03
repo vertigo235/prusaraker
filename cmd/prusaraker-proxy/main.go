@@ -5,11 +5,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -18,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -129,6 +132,31 @@ func run(ctx context.Context, cfg config) error {
 	return nil
 }
 
+const (
+	queuePollInterval   = 2 * time.Second
+	queueHandoffTimeout = 24 * time.Hour
+)
+
+type queueStatusResponse struct {
+	Result struct {
+		RecoveryRequired bool `json:"recovery_required"`
+		Blocked          bool `json:"blocked"`
+		Jobs             []struct {
+			QueueID string `json:"queue_id"`
+			Status  string `json:"status"`
+			Error   string `json:"error"`
+		} `json:"jobs"`
+	} `json:"result"`
+}
+
+type uploadResponse struct {
+	Item struct {
+		Path string `json:"path"`
+	} `json:"item"`
+	PrintQueued bool   `json:"print_queued"`
+	QueueID     string `json:"queue_id"`
+}
+
 func newProxy(upstream, namespace, printer string) (http.Handler, error) {
 	target, err := url.Parse(upstream)
 	if err != nil || target.Scheme == "" || target.Host == "" {
@@ -149,6 +177,39 @@ func newProxy(upstream, namespace, printer string) (http.Handler, error) {
 		original(r)
 		r.URL.Path = strings.TrimRight(target.Path, "/") + prefix + ensureLeadingSlash(incomingPath)
 		r.URL.RawPath = ""
+		if r.Method == http.MethodPost && incomingPath == "/server/files/upload" {
+			r.Header.Set("X-PrusaRaker-Queue-Handoff", "1")
+		}
+	}
+	proxy.ModifyResponse = func(response *http.Response) error {
+		request := response.Request
+		if request == nil || request.Header.Get("X-PrusaRaker-Queue-Handoff") != "1" || response.StatusCode < 200 || response.StatusCode >= 300 {
+			return nil
+		}
+		body, err := io.ReadAll(response.Body)
+		if err != nil {
+			return err
+		}
+		_ = response.Body.Close()
+		response.Body = io.NopCloser(bytes.NewReader(body))
+
+		var upload uploadResponse
+		if json.Unmarshal(body, &upload) != nil || !upload.PrintQueued {
+			return nil
+		}
+		if upload.QueueID == "" || upload.Item.Path == "" {
+			return replaceResponse(response, http.StatusBadGateway, "upload response did not identify the queued file")
+		}
+		filePath, err := queueFilePath(upload.Item.Path)
+		if err != nil {
+			return replaceResponse(response, http.StatusBadGateway, err.Error())
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), queueHandoffTimeout)
+		defer cancel()
+		if err := waitAndHandoff(ctx, target, namespace, printer, request.Header.Get("X-Api-Key"), upload.QueueID, filePath); err != nil {
+			return replaceResponse(response, http.StatusBadGateway, err.Error())
+		}
+		return nil
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +219,115 @@ func newProxy(upstream, namespace, printer string) (http.Handler, error) {
 		}
 		proxy.ServeHTTP(w, r)
 	}), nil
+}
+
+func queueFilePath(value string) (string, error) {
+	value = strings.TrimPrefix(value, "/")
+	if strings.HasPrefix(value, "usb/") {
+		value = strings.TrimPrefix(value, "usb/")
+	}
+	if value == "" || path.Base(value) != value || value == "." || value == ".." {
+		return "", fmt.Errorf("upload response returned an unsafe file path")
+	}
+	return "usb/" + value, nil
+}
+
+func waitAndHandoff(ctx context.Context, target *url.URL, namespace, printer, apiKey, queueID, filePath string) error {
+	client := &http.Client{}
+	queuePath := "/api/v1/modules/" + namespace + "/" + printer + "/server/files/queue"
+	for {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, joinedURL(target, queuePath), nil)
+		if err != nil {
+			return err
+		}
+		request.Header.Set("Accept", "application/json")
+		if apiKey != "" {
+			request.Header.Set("X-Api-Key", apiKey)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			return fmt.Errorf("wait for upload queue: %w", err)
+		}
+		var status queueStatusResponse
+		decodeErr := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&status)
+		_ = response.Body.Close()
+		if decodeErr != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+			return fmt.Errorf("wait for upload queue: invalid status response")
+		}
+		found := false
+		for _, job := range status.Result.Jobs {
+			if job.QueueID != queueID {
+				continue
+			}
+			found = true
+			if job.Status == "failed" {
+				return fmt.Errorf("upload failed: %s", nonEmpty(job.Error, "the printer rejected the file"))
+			}
+			break
+		}
+		if !found {
+			if status.Result.RecoveryRequired || status.Result.Blocked {
+				return errors.New("upload queue became blocked before the file was handed to the print queue")
+			}
+			break
+		}
+		timer := time.NewTimer(queuePollInterval)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("wait for upload queue: %w", ctx.Err())
+		}
+	}
+
+	body, err := json.Marshal(map[string]string{"path": filePath})
+	if err != nil {
+		return err
+	}
+	queuePath = "/api/v1/modules/com.github.aux.prusa3d.simple-queue/printers/" + printer + "/entries"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, joinedURL(target, queuePath), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		request.Header.Set("X-Api-Key", apiKey)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return fmt.Errorf("add landed file to print queue: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		return fmt.Errorf("add landed file to print queue: HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(detail)))
+	}
+	return nil
+}
+
+func nonEmpty(value, fallback string) string {
+	if strings.TrimSpace(value) != "" {
+		return value
+	}
+	return fallback
+}
+
+func joinedURL(target *url.URL, suffix string) string {
+	copy := *target
+	copy.Path = strings.TrimRight(target.Path, "/") + suffix
+	copy.RawPath = ""
+	return copy.String()
+}
+
+func replaceResponse(response *http.Response, status int, message string) error {
+	body, _ := json.Marshal(map[string]any{"error": map[string]string{"message": message}})
+	response.StatusCode = status
+	response.Status = fmt.Sprintf("%d %s", status, http.StatusText(status))
+	response.Header.Set("Content-Type", "application/json")
+	response.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	response.Body = io.NopCloser(bytes.NewReader(body))
+	return nil
 }
 
 func ensureLeadingSlash(value string) string {

@@ -105,7 +105,7 @@ Install the release with the Prusa Connect binary while the server is stopped
 (or through the module-install API):
 
 ```sh
-prusa-connect module add github.com/vertigo235/prusaraker@0.3.5 \
+prusa-connect module add github.com/vertigo235/prusaraker@0.3.6 \
   -from /apps/prusaraker/dist -approve
 ```
 
@@ -166,9 +166,15 @@ landed from the upload route are addressed. A rejected upload (e.g. access
 denied) never reaches the queue; the upload endpoint still validates and
 queues internally. Upload-only sends (`start=false`) never touch the queue.
 
-The Python agent is currently a prototype and needs live Orca testing before
-replacing the proxy in production. Give every printer a distinct hostname or
-port. Orca identifies devices by host and port, not by the URL path; if the
+The deployment's per-printer proxy now performs the same handoff for vanilla
+Orca `print=true` requests: it marks the upload for transfer-only handling,
+waits for the native upload queue to finish, and adds the landed `usb/<name>`
+file to Simple Queue. Use the proxy listener (for example port `8068`) for
+this behavior; a direct module URL on core port `8090` retains the legacy
+PrusaRaker direct-print behavior. The Python agent is still available for
+clients that cannot use the proxy.
+
+Give every printer a distinct hostname or port. Orca identifies devices by host and port, not by the URL path; if the
 active preset changes to another path without changing that identity, the
 agent fails closed and requires reconnecting instead of risking a print on the
 previous printer.

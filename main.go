@@ -32,7 +32,7 @@ import (
 
 const (
 	name    = "prusaraker"
-	release = extension.Version("0.3.5")
+	release = extension.Version("0.3.6")
 )
 
 //go:embed openapi.json
@@ -303,6 +303,7 @@ func (m *module) upload(w http.ResponseWriter, r *http.Request) {
 		source:    upload.source,
 		size:      upload.size,
 		print:     upload.print,
+		handoff:   upload.print && r.Header.Get("X-PrusaRaker-Queue-Handoff") == "1",
 	})
 	if err != nil {
 		status := http.StatusConflict

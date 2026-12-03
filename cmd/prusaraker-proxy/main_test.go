@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -35,6 +36,53 @@ func TestProxyForwardsMoonrakerPathAndCredentials(t *testing.T) {
 
 	if recorder.Code != http.StatusNoContent {
 		t.Fatalf("status = %d", recorder.Code)
+	}
+}
+
+func TestPrintUploadWaitsForLandingAndAddsSimpleQueueEntry(t *testing.T) {
+	var uploadSeen, queueSeen, handoffSeen bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/modules/test.ns/printer-1/server/files/upload":
+			uploadSeen = true
+			if r.Header.Get("X-PrusaRaker-Queue-Handoff") != "1" {
+				t.Fatalf("handoff header missing")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"item":{"path":"benchy.gcode"},"print_queued":true,"queue_id":"q-1"}`))
+		case "/api/v1/modules/test.ns/printer-1/server/files/queue":
+			queueSeen = true
+			_, _ = w.Write([]byte(`{"result":{"jobs":[],"blocked":false,"recovery_required":false}}`))
+		case "/api/v1/modules/com.github.aux.prusa3d.simple-queue/printers/printer-1/entries":
+			handoffSeen = true
+			if r.Header.Get("X-Api-Key") != "secret" {
+				t.Fatalf("handoff API key = %q", r.Header.Get("X-Api-Key"))
+			}
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body["path"] != "usb/benchy.gcode" {
+				t.Fatalf("handoff path = %q", body["path"])
+			}
+			w.WriteHeader(http.StatusCreated)
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer upstream.Close()
+
+	proxy, err := newProxy(upstream.URL, "test.ns", "printer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/server/files/upload", strings.NewReader("upload"))
+	request.Header.Set("X-Api-Key", "secret")
+	recorder := httptest.NewRecorder()
+	proxy.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK || !uploadSeen || !queueSeen || !handoffSeen {
+		t.Fatalf("status=%d upload=%v queue=%v handoff=%v body=%s", recorder.Code, uploadSeen, queueSeen, handoffSeen, recorder.Body.String())
 	}
 }
 

@@ -271,6 +271,22 @@ func TestQueuedDefiniteRefusalVersusAmbiguousOutcome(t *testing.T) {
 	}
 }
 
+func TestHandoffJobDoesNotStartDirectPrint(t *testing.T) {
+	m := queueTestModule(t, func(_ context.Context, method wirerpc.Method, _ any) (json.RawMessage, error) {
+		if method == accessapi.MethodCheck {
+			return queueReply(accessapi.Decision{Allowed: true})
+		}
+		return nil, errors.New("handoff job made an unexpected printer call: " + string(method))
+	})
+	job := stageQueueJob(t, m)
+	job.print = true
+	job.landed = true
+	job.handoff = true
+	if err := m.processUploadJob(job); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestResumeDoesNotPrintAReusedLandedPath(t *testing.T) {
 	m := queueTestModule(t, func(_ context.Context, method wirerpc.Method, _ any) (json.RawMessage, error) {
 		if method == accessapi.MethodCheck {

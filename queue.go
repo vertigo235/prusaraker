@@ -64,6 +64,7 @@ type uploadJob struct {
 	source          string
 	size            int64
 	print           bool
+	handoff         bool
 	status          string
 	err             string
 	landed          bool
@@ -918,7 +919,7 @@ func (m *module) processUploadJob(job *uploadJob) error {
 	}
 
 	if job.landed {
-		if !job.print {
+		if !job.print || job.handoff {
 			return nil
 		}
 		return m.startAndWaitPrint(job, pathOnPrinter)
@@ -977,7 +978,7 @@ func (m *module) processUploadJob(job *uploadJob) error {
 		return err
 	}
 	job.landed = true
-	if !job.print {
+	if !job.print || job.handoff {
 		return nil
 	}
 	return m.startAndWaitPrint(job, job.landedPath)
