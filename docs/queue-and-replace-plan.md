@@ -10,9 +10,9 @@ verification and durable restart recovery remain.
 Make one module upload flow do two things:
 
 1. Serialize uploads per printer.
-2. Never create a numbered copy or delete an existing destination without a
-   core-side transfer reservation. Existing files require manual deletion and
-   queue resume.
+2. Never create a numbered copy. Replace an existing destination only before
+   transfer, after checking that it is not printing or queued for printing; an
+   uncertain deletion is fenced rather than retried.
 
 This is a prusaraker-only change. No core, SDK, OrcaSlicer, or printer changes
 are planned.
@@ -24,7 +24,8 @@ The upload route now:
 1. checks the caller's operate and read-storage permissions
 2. stores the multipart file under the module data directory
 3. enqueues it per printer and answers `202 Accepted`
-4. checks the destination and transfers only when it is absent
+4. checks the destination and, when safe, deletes an existing file before
+   transferring the replacement
 5. confirms the file size and writable landed state before advancing
 
 The queue also checks the submitter's permissions again before acting as the
@@ -40,9 +41,9 @@ The target behavior:
 - storage transfers may run while the printer is printing
 - a complete read-only xBuddy file counts as an uploaded file; upload-and-print
   jobs wait for the preview/end screen to release it before starting
-- the destination file is not replaced automatically; an existing file blocks
-  the queue until an operator deletes it and resumes
-- failure is visible and is not automatically retried
+- an existing destination is replaced only when it is not actively printing,
+  already in the native upload queue, or already in Simple Queue
+- an uncertain replacement is visible, fenced, and is not automatically retried
 - files whose transfer was refused are retained
 
 ## Replacement plan (extension-only)
@@ -77,24 +78,28 @@ For each job, at execution time (not enqueue time):
 3. Read the USB directory with `device.files`.
 4. Match the requested long/display name. A short-name-only collision is
    ambiguous and fails closed.
-5. If a file already exists, stop without deleting it or creating `[1]`.
-6. After an operator deletes the old file, resume the blocked job.
-7. Send with `KeepBoth: false`.
-8. Wait for the matching `device.transfer.settled` event and require success.
-9. Confirm a non-folder, non-read-only destination with the exact source size.
-10. For `print=true`, wait for the resulting Connect job to appear and settle.
+5. If a file already exists, refuse folders, read-only files, active prints,
+   and queued destinations; otherwise delete the old file while the dispatch
+   barrier is held.
+6. Send with `KeepBoth: false`.
+7. Wait for the matching `device.transfer.settled` event and require success.
+8. Confirm a non-folder, non-read-only destination with the exact source size.
+9. For `print=true`, wait for the resulting Connect job to appear and settle.
 
-Automatic destructive replacement is intentionally disabled because the module
-API cannot reserve a transfer slot before deleting the old file.
+Replacement is intentionally limited to the pre-transfer window. If the
+file-deletion command has an unknown outcome, the job cannot be resumed
+blindly; discard it after inspecting the printer.
 
 ### Failure behavior
 
 Do not treat an ambiguous destination as safe:
 
 - missing file => proceed without delete
-- existing file => stop without mutation; delete manually and resume
+- existing active/queued file => fail without mutation
 - full file listing failed / inconclusive => fail closed
 - folder/read-only/alias mismatch => fail with a clear error
+- deletion refusal => retain the source and stop the queue
+- unknown deletion outcome => retain the source and require discard
 - send/print refused or busy => retain the source and stop the queue
 - unknown transfer or print outcome => retain the source and require discard
 
@@ -187,6 +192,7 @@ print upload that has not started is discard-only: a listing or matching size
 cannot prove that a reused path still holds the staged upload. Re-upload it;
 never delete an already-transferred destination as a resume step.
 
+An explicit caller cancel is already a settled transfer: discard it automatically, remove its source and continue.
 Discard drops the head and source, not the unresolved printer-side operation.
 An ambiguous discarded operation retains a printer fence and leaves the tail
 blocked, including after further discards. Resume, discard, and recovery

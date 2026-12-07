@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -219,6 +220,13 @@ func TestSameDestinationMatchesPrinterLongAndShortNames(t *testing.T) {
 	}
 	if match, ambiguous := destinationMatch(file, "usb/MODEL~1.BGC"); match || !ambiguous {
 		t.Fatalf("short-name collision = match %v, ambiguous %v", match, ambiguous)
+	}
+}
+
+func TestQueueHandoffRequestedByQuery(t *testing.T) {
+	request := httptest.NewRequest("POST", "/printer/server/files/upload?"+queueHandoffQuery+"=1", nil)
+	if !queueHandoffRequested(request) {
+		t.Fatal("query handoff marker was not recognized")
 	}
 }
 

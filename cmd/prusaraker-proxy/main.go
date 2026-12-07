@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -27,7 +29,11 @@ import (
 	"time"
 )
 
-const moduleNamespace = "com.github.aux.vertigo235.prusaraker"
+const (
+	moduleNamespace    = "com.github.aux.vertigo235.prusaraker"
+	queueHandoffHeader = "X-PrusaRaker-Queue-Handoff"
+	queueHandoffQuery  = "prusaraker_queue_handoff"
+)
 
 type config struct {
 	Upstream  string     `json:"upstream"`
@@ -157,6 +163,10 @@ type uploadResponse struct {
 	QueueID     string `json:"queue_id"`
 }
 
+func queueHandoffRequested(r *http.Request) bool {
+	return r != nil && (r.Header.Get(queueHandoffHeader) == "1" || r.URL.Query().Get(queueHandoffQuery) == "1")
+}
+
 func newProxy(upstream, namespace, printer string) (http.Handler, error) {
 	target, err := url.Parse(upstream)
 	if err != nil || target.Scheme == "" || target.Host == "" {
@@ -178,12 +188,15 @@ func newProxy(upstream, namespace, printer string) (http.Handler, error) {
 		r.URL.Path = strings.TrimRight(target.Path, "/") + prefix + ensureLeadingSlash(incomingPath)
 		r.URL.RawPath = ""
 		if r.Method == http.MethodPost && incomingPath == "/server/files/upload" {
-			r.Header.Set("X-PrusaRaker-Queue-Handoff", "1")
+			r.Header.Set(queueHandoffHeader, "1")
+			query := r.URL.Query()
+			query.Set(queueHandoffQuery, "1")
+			r.URL.RawQuery = query.Encode()
 		}
 	}
 	proxy.ModifyResponse = func(response *http.Response) error {
 		request := response.Request
-		if request == nil || request.Header.Get("X-PrusaRaker-Queue-Handoff") != "1" || response.StatusCode < 200 || response.StatusCode >= 300 {
+		if request == nil || !queueHandoffRequested(request) || response.StatusCode < 200 || response.StatusCode >= 300 {
 			return nil
 		}
 		body, err := io.ReadAll(response.Body)
@@ -217,8 +230,132 @@ func newProxy(upstream, namespace, printer string) (http.Handler, error) {
 			http.Error(w, "invalid path", http.StatusBadRequest)
 			return
 		}
+		if r.Method == http.MethodPost && r.URL.Path == "/server/files/upload" {
+			cleanup, filename, _, err := spoolUpload(r)
+			if err != nil {
+				http.Error(w, "invalid upload: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			if cleanup != nil {
+				defer cleanup()
+			}
+			if filename != "" {
+				queued, err := simpleQueueContains(r.Context(), target, printer, r.Header.Get("X-Api-Key"), filename)
+				if err != nil {
+					http.Error(w, "cannot verify the printer print queue: "+err.Error(), http.StatusBadGateway)
+					return
+				}
+				if queued {
+					http.Error(w, "the file is already in the printer print queue; remove or finish that queue entry before replacing it", http.StatusConflict)
+					return
+				}
+			}
+		}
 		proxy.ServeHTTP(w, r)
 	}), nil
+}
+
+func spoolUpload(r *http.Request) (func(), string, bool, error) {
+	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
+		return nil, "", false, nil
+	}
+	file, err := os.CreateTemp("", "prusaraker-upload-*")
+	if err != nil {
+		return nil, "", false, err
+	}
+	remove := func() {
+		_ = file.Close()
+		_ = os.Remove(file.Name())
+	}
+	if _, err = io.Copy(file, r.Body); err != nil {
+		remove()
+		return nil, "", false, err
+	}
+	if err = r.Body.Close(); err != nil {
+		remove()
+		return nil, "", false, err
+	}
+	if _, err = file.Seek(0, io.SeekStart); err != nil {
+		remove()
+		return nil, "", false, err
+	}
+
+	reader := multipart.NewReader(file, params["boundary"])
+	var filename string
+	var printRequested bool
+	for {
+		part, nextErr := reader.NextPart()
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			remove()
+			return nil, "", false, nextErr
+		}
+		switch part.FormName() {
+		case "file":
+			filename = path.Base(strings.ReplaceAll(part.FileName(), `\`, "/"))
+		case "print":
+			value, readErr := io.ReadAll(io.LimitReader(part, 64))
+			if readErr != nil {
+				part.Close()
+				remove()
+				return nil, "", false, readErr
+			}
+			printRequested = strings.EqualFold(strings.TrimSpace(string(value)), "true") || strings.TrimSpace(string(value)) == "1"
+		}
+		_ = part.Close()
+	}
+	if _, err = file.Seek(0, io.SeekStart); err != nil {
+		remove()
+		return nil, "", false, err
+	}
+	r.Body = file
+	return remove, filename, printRequested, nil
+}
+
+func simpleQueueContains(ctx context.Context, target *url.URL, printer, apiKey, filename string) (bool, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, joinedURL(target, "/api/v1/modules/com.github.aux.prusa3d.simple-queue/printers/"+printer), nil)
+	if err != nil {
+		return false, err
+	}
+	request.Header.Set("Accept", "application/json")
+	if apiKey != "" {
+		request.Header.Set("X-Api-Key", apiKey)
+	}
+	response, err := (&http.Client{}).Do(request)
+	if err != nil {
+		return false, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return false, fmt.Errorf("HTTP %d", response.StatusCode)
+	}
+	var view struct {
+		Entries []struct {
+			Path  string `json:"path"`
+			State string `json:"state"`
+		} `json:"entries"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&view); err != nil {
+		return false, err
+	}
+	targetPath := "usb/" + filename
+	for _, entry := range view.Entries {
+		if entry.State != "" && strings.EqualFold(normalizeQueuePath(entry.Path), targetPath) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func normalizeQueuePath(value string) string {
+	value = strings.TrimPrefix(value, "/")
+	if !strings.HasPrefix(value, "usb/") {
+		value = "usb/" + value
+	}
+	return value
 }
 
 func queueFilePath(value string) (string, error) {

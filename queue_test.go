@@ -62,6 +62,71 @@ func stageQueueJob(t *testing.T, m *module) *uploadJob {
 	return job
 }
 
+func TestReplaceExistingDestinationBeforeTransfer(t *testing.T) {
+	var command deviceapi.CommandParams
+	m := queueTestModule(t, func(_ context.Context, method wirerpc.Method, params any) (json.RawMessage, error) {
+		switch method {
+		case deviceapi.MethodFiles:
+			return queueReply(deviceapi.Listing{
+				Entry: &deviceapi.File{Path: "usb", Folder: true},
+				Items: []deviceapi.File{{Path: "usb/part.gcode", Name: "part.gcode", Size: 4}},
+				Total: 1,
+			})
+		case deviceapi.MethodJobs:
+			return queueReply(deviceapi.Jobs{})
+		case deviceapi.MethodCommand:
+			command = params.(deviceapi.CommandParams)
+			return queueReply(deviceapi.Result{OK: true})
+		default:
+			t.Fatalf("unexpected RPC %s", method)
+			return nil, nil
+		}
+	})
+	job := &uploadJob{deviceID: "p", name: "part.gcode"}
+	if err := m.replaceDestination(context.Background(), job, "usb/part.gcode"); err != nil {
+		t.Fatal(err)
+	}
+	if !job.replaceAttempted || !job.replaceSettled {
+		t.Fatalf("replacement state: attempted=%v settled=%v", job.replaceAttempted, job.replaceSettled)
+	}
+	if command.Verb != printerDeleteFileVerb || command.ID != "p" || command.Args["path"] != "usb/part.gcode" {
+		t.Fatalf("delete command = %#v", command)
+	}
+}
+
+func TestDoNotReplaceFileBeingPrinted(t *testing.T) {
+	var deleteCalled bool
+	m := queueTestModule(t, func(_ context.Context, method wirerpc.Method, _ any) (json.RawMessage, error) {
+		switch method {
+		case deviceapi.MethodFiles:
+			return queueReply(deviceapi.Listing{
+				Entry: &deviceapi.File{Path: "usb", Folder: true},
+				Items: []deviceapi.File{{Path: "usb/part.gcode", Name: "part.gcode", Size: 4}},
+				Total: 1,
+			})
+		case deviceapi.MethodJobs:
+			return queueReply(deviceapi.Jobs{Current: &deviceapi.Job{Path: "/usb/part.gcode", DisplayName: "part.gcode"}})
+		case deviceapi.MethodCommand:
+			deleteCalled = true
+		}
+		return nil, errors.New("unexpected RPC")
+	})
+	job := &uploadJob{deviceID: "p", name: "part.gcode"}
+	if err := m.ensureDestinationReplaceable(context.Background(), job, "usb/part.gcode"); err == nil || !strings.Contains(err.Error(), "while the printer is printing it") {
+		t.Fatalf("replace check error = %v", err)
+	}
+	if deleteCalled {
+		t.Fatal("delete command was sent for the active print")
+	}
+}
+
+func TestUncertainReplacementCannotResume(t *testing.T) {
+	job := &uploadJob{id: "q-1", status: "failed", replaceAttempted: true}
+	if canResumeQueueJob(job) {
+		t.Fatal("uncertain replacement was resumable")
+	}
+}
+
 func TestUnrelatedEventsCannotReleaseDirectDispatch(t *testing.T) {
 	for _, script := range []string{"print", `SDCARD_PRINT_FILE FILENAME="part.gcode"`, "M24"} {
 		for _, refused := range []bool{false, true} {
@@ -734,5 +799,46 @@ func TestCoverageIsNotAdvertisedBeforeStreamOpen(t *testing.T) {
 	}
 	if tracker.coverageCurrent(0) {
 		t.Fatal("failed stream open advertised coverage")
+	}
+}
+
+func TestExplicitlyCancelledTransferIsDiscardedAutomatically(t *testing.T) {
+	var m *module
+	m = queueTestModule(t, func(_ context.Context, method wirerpc.Method, _ any) (json.RawMessage, error) {
+		switch method {
+		case accessapi.MethodCheck:
+			return queueReply(accessapi.Decision{Allowed: true})
+		case deviceapi.MethodFiles:
+			return queueReply(queueListing(false))
+		case deviceapi.MethodJobs:
+			return queueReply(deviceapi.Jobs{})
+		case deviceapi.MethodSend:
+			m.events.apply(testEvent(event.TypeDeviceTransferSettled, event.TransferSettled{
+				TransferID: "t-1", State: event.TransferCancelled, Reason: "a caller stopped the transfer",
+			}))
+			return queueReply(deviceapi.Sent{TransferID: "t-1", Path: "usb/part.gcode"})
+		default:
+			t.Fatalf("unexpected RPC %s", method)
+			return nil, nil
+		}
+	})
+	job := stageQueueJob(t, m)
+	job.print = false
+	queue := &printerQueue{jobs: []*uploadJob{job}, bytes: job.size, running: true}
+	done := make(chan struct{})
+	go func() {
+		m.runUploadQueue("p", queue)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("cancelled upload worker did not stop")
+	}
+	if len(queue.jobs) != 0 || queue.bytes != 0 || queue.blocked || queue.running {
+		t.Fatalf("queue after explicit cancel: jobs=%#v bytes=%d blocked=%v running=%v", queue.jobs, queue.bytes, queue.blocked, queue.running)
+	}
+	if _, err := os.Stat(filepath.Join(m.dataDir(), "print", job.source)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged source cleanup: err=%v", err)
 	}
 }

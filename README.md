@@ -26,13 +26,15 @@ upload-and-print job waits for the file to become writable before starting.
 Storage transfers are allowed while a printer is printing; an upload-and-print
 job also waits for the current print to finish. Inspect a queue with `GET /{printer}/server/files/queue`.
 
-Uploads never create `[1]` copies and never delete an existing printer file
-behind Connect's transfer reservation. If the destination already exists, the
-queue stops safely before transferring; delete the old file on the printer,
-then resume that pre-transfer job. Never delete the destination of a job that
-has already transferred. This avoids losing the old file on a busy refusal. The
+Uploads never create `[1]` copies. Before a new transfer, PrusaRaker safely
+replaces an existing file at the exact destination, but refuses to replace a
+file that is actively printing, is already in the native upload queue, or is
+already in Simple Queue. A replacement is performed by deleting the old file
+before the new transfer; an uncertain deletion is fenced and cannot be blindly
+retried. Never delete the destination of a job that has already transferred. The
 module checks the submitter's operate/read-storage permissions before accepting
-and again before each module-owned transfer or print. A failed queue stops for
+and again before each module-owned transfer or print. An explicit caller cancel is a settled transfer, not a failure: it discards the head,
+removes its staged source and unblocks the tail. A failed queue stops for
 that printer; the Upload queue tab provides safe Retry and Discard actions for
 the blocked head. The same actions are available with
 `POST /{printer}/server/files/queue/resume` and
@@ -105,7 +107,7 @@ Install the release with the Prusa Connect binary while the server is stopped
 (or through the module-install API):
 
 ```sh
-prusa-connect module add github.com/vertigo235/prusaraker@0.3.6 \
+prusa-connect module add github.com/vertigo235/prusaraker@0.3.9 \
   -from /apps/prusaraker/dist -approve
 ```
 

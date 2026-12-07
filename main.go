@@ -31,8 +31,10 @@ import (
 )
 
 const (
-	name    = "prusaraker"
-	release = extension.Version("0.3.6")
+	name               = "prusaraker"
+	release            = extension.Version("0.3.9")
+	queueHandoffHeader = "X-PrusaRaker-Queue-Handoff"
+	queueHandoffQuery  = "prusaraker_queue_handoff"
 )
 
 //go:embed openapi.json
@@ -252,6 +254,10 @@ func (m *module) databaseItem(w http.ResponseWriter, r *http.Request) {
 	}})
 }
 
+func queueHandoffRequested(r *http.Request) bool {
+	return r.Header.Get(queueHandoffHeader) == "1" || r.URL.Query().Get(queueHandoffQuery) == "1"
+}
+
 func (m *module) upload(w http.ResponseWriter, r *http.Request) {
 	d, err := m.device(r)
 	if err != nil {
@@ -303,7 +309,7 @@ func (m *module) upload(w http.ResponseWriter, r *http.Request) {
 		source:    upload.source,
 		size:      upload.size,
 		print:     upload.print,
-		handoff:   upload.print && r.Header.Get("X-PrusaRaker-Queue-Handoff") == "1",
+		handoff:   upload.print && queueHandoffRequested(r),
 	})
 	if err != nil {
 		status := http.StatusConflict

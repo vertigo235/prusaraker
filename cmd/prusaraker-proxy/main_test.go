@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,14 +41,24 @@ func TestProxyForwardsMoonrakerPathAndCredentials(t *testing.T) {
 	}
 }
 
+func TestQueueHandoffRequestedByQuery(t *testing.T) {
+	request := httptest.NewRequest(http.MethodPost, "/server/files/upload?"+queueHandoffQuery+"=1", nil)
+	if !queueHandoffRequested(request) {
+		t.Fatal("query handoff marker was not recognized")
+	}
+}
+
 func TestPrintUploadWaitsForLandingAndAddsSimpleQueueEntry(t *testing.T) {
 	var uploadSeen, queueSeen, handoffSeen bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/modules/test.ns/printer-1/server/files/upload":
 			uploadSeen = true
-			if r.Header.Get("X-PrusaRaker-Queue-Handoff") != "1" {
+			if r.Header.Get(queueHandoffHeader) != "1" {
 				t.Fatalf("handoff header missing")
+			}
+			if r.URL.Query().Get(queueHandoffQuery) != "1" {
+				t.Fatalf("handoff query missing: %q", r.URL.RawQuery)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"item":{"path":"benchy.gcode"},"print_queued":true,"queue_id":"q-1"}`))
@@ -83,6 +95,48 @@ func TestPrintUploadWaitsForLandingAndAddsSimpleQueueEntry(t *testing.T) {
 
 	if recorder.Code != http.StatusOK || !uploadSeen || !queueSeen || !handoffSeen {
 		t.Fatalf("status=%d upload=%v queue=%v handoff=%v body=%s", recorder.Code, uploadSeen, queueSeen, handoffSeen, recorder.Body.String())
+	}
+}
+
+func TestProxyRejectsUploadAlreadyInSimpleQueue(t *testing.T) {
+	var upstreamUpload bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/modules/com.github.aux.prusa3d.simple-queue/printers/printer-1":
+			_, _ = w.Write([]byte(`{"entries":[{"path":"usb/benchy.gcode","state":"waiting"}]}`))
+		case "/api/v1/modules/test.ns/printer-1/server/files/upload":
+			upstreamUpload = true
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer upstream.Close()
+
+	proxy, err := newProxy(upstream.URL, "test.ns", "printer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if err = writer.WriteField("print", "true"); err != nil {
+		t.Fatal(err)
+	}
+	part, err := writer.CreateFormFile("file", "benchy.gcode")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte("G1 X1"))
+	if err = writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/server/files/upload", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request.Header.Set("X-Api-Key", "secret")
+	recorder := httptest.NewRecorder()
+	proxy.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusConflict || upstreamUpload {
+		t.Fatalf("status=%d upstream_upload=%v body=%s", recorder.Code, upstreamUpload, recorder.Body.String())
 	}
 }
 

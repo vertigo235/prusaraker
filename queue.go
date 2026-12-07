@@ -34,6 +34,7 @@ const (
 	settlementPollDelay   = 5 * time.Second
 	recoveryCheckDelay    = 2 * time.Second
 	maxFileListingPage    = deviceapi.MaxPageLimit
+	printerDeleteFileVerb = "core.command.delete_file"
 )
 
 var (
@@ -46,6 +47,7 @@ var (
 	errQueueBlocked           = errors.New("prusaraker: printer upload queue is blocked after a failed job")
 	errQueuePermission        = errors.New("prusaraker: the caller is not allowed to queue this upload")
 	errQueueAccessUnavailable = errors.New("prusaraker: authorization service is unavailable")
+	errQueueDestinationQueued = errors.New("prusaraker: destination is already in this printer's upload queue; wait for it or discard it before uploading a replacement")
 )
 
 const (
@@ -57,27 +59,29 @@ const (
 )
 
 type uploadJob struct {
-	id              string
-	deviceID        string
-	principal       string
-	name            string
-	source          string
-	size            int64
-	print           bool
-	handoff         bool
-	status          string
-	err             string
-	landed          bool
-	attempted       bool
-	transferID      string
-	transferSettled bool
-	printAttempted  bool
-	printCommandID  string
-	printID         string
-	printOutcome    string
-	printSettled    bool
-	landedPath      string
-	retry           bool
+	id               string
+	deviceID         string
+	principal        string
+	name             string
+	source           string
+	size             int64
+	print            bool
+	handoff          bool
+	status           string
+	err              string
+	landed           bool
+	attempted        bool
+	transferID       string
+	transferSettled  bool
+	printAttempted   bool
+	replaceAttempted bool
+	replaceSettled   bool
+	printCommandID   string
+	printID          string
+	printOutcome     string
+	printSettled     bool
+	landedPath       string
+	retry            bool
 }
 
 type printerQueue struct {
@@ -838,6 +842,11 @@ func (m *module) enqueueUpload(ctx context.Context, job uploadJob) (queueReceipt
 	if queue.blocked {
 		return queueReceipt{}, errQueueBlocked
 	}
+	for _, queued := range queue.jobs {
+		if samePath("usb/"+queued.name, "usb/"+job.name) {
+			return queueReceipt{}, errQueueDestinationQueued
+		}
+	}
 	if len(queue.jobs) >= maxQueuedJobs || queue.bytes+job.size > maxQueuedBytes {
 		return queueReceipt{}, errQueueFull
 	}
@@ -876,6 +885,17 @@ func (m *module) runUploadQueue(deviceID string, queue *printerQueue) {
 		}
 
 		m.queueMu.Lock()
+		if err != nil && isExplicitlyCancelledTransfer(err) {
+			queue.bytes -= job.size
+			queue.jobs = queue.jobs[1:]
+			queue.running = true
+			m.queueMu.Unlock()
+			if removeErr := os.Remove(filepath.Join(m.dataDir(), "print", job.source)); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				fmt.Fprintf(os.Stderr, "prusaraker: upload %s was cancelled but staged source cleanup failed: %v\n", job.id, removeErr)
+			}
+			fmt.Fprintf(os.Stderr, "prusaraker: upload %s for printer %s was cancelled and discarded\n", job.id, deviceID)
+			continue
+		}
 		if err != nil {
 			job.status = "failed"
 			job.err = err.Error()
@@ -905,6 +925,9 @@ func (m *module) processUploadJob(job *uploadJob) error {
 
 	pathOnPrinter := nonEmpty(job.landedPath, "usb/"+job.name)
 	if job.retry {
+		if job.replaceAttempted && !job.replaceSettled {
+			return errors.New("replacement outcome is unknown; inspect the printer and discard this job before retrying")
+		}
 		// The SDK has no immutable printer-file identity, so a saved path is not proof of the uploaded content.
 		if job.print && job.attempted && !job.printAttempted {
 			return errors.New("cannot safely print a previously transferred file after a failure; discard and re-upload it")
@@ -935,6 +958,10 @@ func (m *module) processUploadJob(job *uploadJob) error {
 	}
 	releaseDispatch, coverageID, err := m.prepareQueuedDispatchRetry(transferCtx, job, pathOnPrinter, false)
 	if err != nil {
+		return err
+	}
+	if err := m.replaceDestination(transferCtx, job, pathOnPrinter); err != nil {
+		releaseDispatch()
 		return err
 	}
 	waiter, err := m.newTransferWaiter(coverageID)
@@ -1140,7 +1167,7 @@ func (m *module) prepareQueuedDispatch(ctx context.Context, job *uploadJob, cove
 		if err := landedFile(file, job.size, target); err != nil {
 			return nil, err
 		}
-	} else if err := m.ensureDestinationAvailable(checkCtx, job, target); err != nil {
+	} else if err := m.ensureDestinationReplaceable(checkCtx, job, target); err != nil {
 		return nil, err
 	}
 	if printing {
@@ -1404,10 +1431,10 @@ func (m *module) trackDirectPrint(deviceID, commandID string, generation uint64,
 	}()
 }
 
-func (m *module) ensureDestinationAvailable(ctx context.Context, job *uploadJob, target string) error {
+func (m *module) ensureDestinationReplaceable(ctx context.Context, job *uploadJob, target string) error {
 	file, found, err := m.findDestination(ctx, job, target)
 	if err != nil {
-		return fmt.Errorf("inspect %s before sending: %w", target, err)
+		return fmt.Errorf("inspect %s before replacing: %w", target, err)
 	}
 	if !found {
 		return nil
@@ -1415,7 +1442,56 @@ func (m *module) ensureDestinationAvailable(ctx context.Context, job *uploadJob,
 	if file.Folder {
 		return fmt.Errorf("refusing %s: the printer holds a folder there", target)
 	}
-	return fmt.Errorf("destination %s already exists; delete it on the printer, then resume this queue job", target)
+	if file.ReadOnly {
+		return fmt.Errorf("refusing to replace %s: the printer marks it read-only", target)
+	}
+	jobs, err := m.devices.Jobs(ctx, deviceapi.JobsParams{ID: job.deviceID})
+	if err != nil {
+		return fmt.Errorf("inspect the printer before replacing %s: %w", target, err)
+	}
+	if jobs.Current != nil && jobs.Current.Ended == nil && sameJobDestination(jobs.Current, target) {
+		return fmt.Errorf("refusing to replace %s while the printer is printing it", target)
+	}
+	return nil
+}
+
+func (m *module) replaceDestination(ctx context.Context, job *uploadJob, target string) error {
+	file, found, err := m.findDestination(ctx, job, target)
+	if err != nil {
+		return fmt.Errorf("inspect %s before replacing: %w", target, err)
+	}
+	if !found {
+		return nil
+	}
+	if file.Folder {
+		return fmt.Errorf("refusing %s: the printer holds a folder there", target)
+	}
+	if file.ReadOnly {
+		return fmt.Errorf("refusing to replace %s: the printer marks it read-only", target)
+	}
+	jobs, err := m.devices.Jobs(ctx, deviceapi.JobsParams{ID: job.deviceID})
+	if err != nil {
+		return fmt.Errorf("inspect the printer before replacing %s: %w", target, err)
+	}
+	if jobs.Current != nil && jobs.Current.Ended == nil && sameJobDestination(jobs.Current, target) {
+		return fmt.Errorf("refusing to replace %s while the printer is printing it", target)
+	}
+
+	job.replaceAttempted = true
+	result, err := m.devices.Command(ctx, deviceapi.CommandParams{
+		ID:   job.deviceID,
+		Verb: printerDeleteFileVerb,
+		Args: map[string]string{"path": target},
+	})
+	if err != nil {
+		return fmt.Errorf("delete existing %s before upload: %w", target, err)
+	}
+	if !result.OK {
+		job.replaceAttempted = false
+		return fmt.Errorf("delete existing %s before upload: %s", target, nonEmpty(result.MachineReason, "the printer refused the deletion"))
+	}
+	job.replaceSettled = true
+	return nil
 }
 
 func (m *module) newTransferWaiter(coverageID uint64) (*transferWaiter, error) {
@@ -1464,6 +1540,11 @@ func (e *settledTransferError) Error() string {
 func transferWasSettled(err error) bool {
 	var settled *settledTransferError
 	return errors.As(err, &settled)
+}
+
+func isExplicitlyCancelledTransfer(err error) bool {
+	var settled *settledTransferError
+	return errors.As(err, &settled) && settled.state == event.TransferCancelled
 }
 
 func (m *module) waitForLanding(ctx context.Context, job *uploadJob, target string) error {
@@ -1737,6 +1818,9 @@ func canResumeQueueJob(job *uploadJob) bool {
 	if job == nil || job.status != "failed" {
 		return false
 	}
+	if job.replaceAttempted && !job.replaceSettled {
+		return false
+	}
 	if job.attempted && job.transferSettled && !job.landed {
 		return false
 	}
@@ -1793,6 +1877,9 @@ func (m *module) resumeQueue(deviceID, queueID string) error {
 		return errors.New("queue job is not the blocked job")
 	}
 	job := queue.jobs[0]
+	if job.replaceAttempted && !job.replaceSettled {
+		return errors.New("cannot safely reuse an uncertain replacement; inspect the printer and discard this job")
+	}
 	if job.print && job.attempted && !job.printAttempted {
 		return errors.New("cannot safely reuse a transferred file after a failure; discard and re-upload it")
 	}
