@@ -264,3 +264,27 @@ class QueueHandoffBehaviorTests(unittest.TestCase):
         with self.assertRaises(self.agent_module.UploadCancelled):
             agent._queue_available("http://127.0.0.1:8090", "79869dff-1e69-4cc1-ba47-290a07b601b5", "key", None, lambda: next(check_state))
 
+
+class PermissionRequestTests(unittest.TestCase):
+    def test_local_permissions_use_new_signature_when_available(self):
+        m = load_agent()
+        calls = []
+        m.orca.request_permissions = lambda **kwargs: calls.append(kwargs)
+        m._request_permissions_for_local_deployment()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["network_http"], ["http://127.0.0.1", "http://localhost"])
+        self.assertEqual(len(calls[0]["fs_create"]), 1)
+        self.assertEqual(len(calls[0]["fs_delete"]), 1)
+
+    def test_local_permissions_fall_back_to_legacy_signature(self):
+        m = load_agent()
+        calls = []
+        def legacy_only(**kwargs):
+            calls.append(kwargs)
+            if "fs_create" in kwargs or "fs_delete" in kwargs:
+                raise TypeError("unsupported keywords")
+        m.orca.request_permissions = legacy_only
+        m._request_permissions_for_local_deployment()
+        self.assertEqual(calls[0]["network_http"], ["http://127.0.0.1", "http://localhost"])
+        self.assertEqual(calls[1]["network"], ["http://127.0.0.1", "http://localhost"])
+        self.assertNotIn("fs_create", calls[1])

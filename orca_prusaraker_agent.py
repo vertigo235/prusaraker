@@ -5,7 +5,7 @@
 # name = "PrusaRaker Printer Agent"
 # description = "Connects OrcaSlicer to PrusaRaker through the full Moonraker host URL."
 # author = "vertigo235"
-# version = "0.2.1"
+# version = "0.2.2"
 # ///
 """Python printer agent for the PrusaRaker Moonraker-compatible module."""
 
@@ -91,7 +91,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         return orca.printer_agent.AgentInfo(
             "prusaraker",
             "PrusaRaker",
-            "0.2.1",
+            "0.2.2",
             "Moonraker-compatible Prusa Connect printer agent",
         )
 
@@ -924,17 +924,35 @@ def _normalize_color(value):
     return text.upper()
 
 
+def _request_permissions_for_local_deployment():
+    # The local deployment listens on localhost. The permission is host-scoped,
+    # so this avoids granting arbitrary network access. Likewise, keep the
+    # filesystem grant limited to the system temporary directory.
+    temp_dir = os.path.normpath(tempfile.gettempdir())
+    temp_tree = temp_dir.rstrip(os.sep) + "/*"
+    network_urls = ["http://127.0.0.1", "http://localhost"]
+    try:
+        orca.request_permissions(
+            network_http=network_urls,
+            threading=True,
+            fs_read=[temp_tree],
+            fs_readwrite=[temp_tree],
+            fs_create=[temp_dir],
+            fs_delete=[temp_dir],
+        )
+    except TypeError:
+        # Older Orca builds expose the seven-argument form and have no
+        # separate create/delete permission bucket.
+        orca.request_permissions(
+            network=network_urls,
+            threading=True,
+            fs_read=[temp_tree],
+            fs_readwrite=[temp_tree],
+        )
+
+
 @orca.plugin
 class PrusaRakerPlugin(orca.base):
     def register_capabilities(self):
-        # The local deployment uses the server on localhost. The permission is
-        # host-scoped, so this avoids granting arbitrary network access.
-        orca.request_permissions(
-            network=["http://127.0.0.1", "http://localhost"],
-            threading=True,
-            fs_read=["/tmp/*"],
-            fs_readwrite=["/tmp/*"],
-            fs_create=["/tmp"],
-            fs_delete=["/tmp"],
-        )
+        _request_permissions_for_local_deployment()
         orca.register_capability(PrusaRakerAgent)
