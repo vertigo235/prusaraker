@@ -443,3 +443,78 @@ func TestNormalizeFilamentIDs(t *testing.T) {
 		t.Fatal("accepted conflicting filament IDs for one material")
 	}
 }
+
+func accessCodeTestModule(t *testing.T) *module {
+	t.Helper()
+	m := &module{data: t.TempDir()}
+	return m
+}
+
+func TestAccessCodeGeneratedLazilyAndStable(t *testing.T) {
+	m := accessCodeTestModule(t)
+	code1, err := m.accessCodeFor("printer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(code1) != accessCodeLength {
+		t.Fatalf("code length = %d, want %d", len(code1), accessCodeLength)
+	}
+	for _, r := range code1 {
+		if !('a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9') {
+			t.Fatalf("code %q is not alphanumeric", code1)
+		}
+	}
+	code2, err := m.accessCodeFor("printer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code1 != code2 {
+		t.Fatalf("code changed between calls: %s != %s", code1, code2)
+	}
+	other, err := m.accessCodeFor("printer-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other == code1 {
+		t.Fatal("different printers share a code")
+	}
+}
+
+func TestAccessCodePersistedAcrossModuleInstances(t *testing.T) {
+	m := accessCodeTestModule(t)
+	code1, err := m.accessCodeFor("printer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := accessCodeTestModule(t)
+	fresh.data = m.data
+	code2, err := fresh.accessCodeFor("printer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code1 != code2 {
+		t.Fatal("persisted code did not survive module restart")
+	}
+}
+
+func TestAccessCodeRotateChangesCode(t *testing.T) {
+	m := accessCodeTestModule(t)
+	code1, err := m.accessCodeFor("printer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code2, err := m.rotateAccessCode("printer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code1 == code2 {
+		t.Fatal("rotated code equals the previous code")
+	}
+	code3, err := m.accessCodeFor("printer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code2 != code3 {
+		t.Fatal("post-rotate read did not return the rotated code")
+	}
+}

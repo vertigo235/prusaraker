@@ -387,6 +387,42 @@
           }
         }
       }
+    },
+    "/{printer}/server/access_code": {
+      "get": {
+        "operationId": "access-code",
+        "summary": "Read (or lazily generate) the bind access code",
+        "description": "Returns the current alphanumeric bind access code for the printer. Lazily generated on first use and persisted for the printer. The same code is stable until rotated.",
+        "responses": {
+          "200": {
+            "description": "The current access code."
+          },
+          "401": {
+            "description": "Credential is missing or not authorized."
+          },
+          "403": {
+            "description": "Operate permission is missing."
+          }
+        }
+      }
+    },
+    "/{printer}/server/access_code/rotate": {
+      "post": {
+        "operationId": "access-code-rotate",
+        "summary": "Rotate the bind access code",
+        "description": "Generates a new code and replaces the previous one.",
+        "responses": {
+          "200": {
+            "description": "The rotated access code."
+          },
+          "401": {
+            "description": "Credential is missing or not authorized."
+          },
+          "403": {
+            "description": "Operate permission is missing."
+          }
+        }
+      }
     }
   }
 }

@@ -32,7 +32,7 @@ import (
 
 const (
 	name               = "prusaraker"
-	release            = extension.Version("0.3.9")
+	release            = extension.Version("0.3.10")
 	queueHandoffHeader = "X-PrusaRaker-Queue-Handoff"
 	queueHandoffQuery  = "prusaraker_queue_handoff"
 )
@@ -54,9 +54,10 @@ type module struct {
 	data          string
 	filamentIDMap map[string]string
 
-	queueMu     sync.Mutex
-	queues      map[string]*printerQueue
-	nextQueueID uint64
+	queueMu        sync.Mutex
+	queues         map[string]*printerQueue
+	nextQueueID    uint64
+	accessCodeMu   sync.Mutex
 
 	operationMu sync.Mutex
 	operations  map[string]*printerGate
@@ -173,6 +174,8 @@ func (m *module) routes() http.Handler {
 	mux.HandleFunc("GET /{printer}/printer/objects/list", with(m.objectList))
 	mux.HandleFunc("GET /{printer}/printer/objects/query", with(m.objectQuery))
 	mux.HandleFunc("GET /{printer}/server/database/item", with(m.databaseItem))
+	mux.HandleFunc("GET /{printer}/server/access_code", with(m.accessCodeRoute))
+	mux.HandleFunc("POST /{printer}/server/access_code/rotate", with(m.rotateAccessCodeRoute))
 	return mux
 }
 
@@ -252,6 +255,46 @@ func (m *module) databaseItem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{
 		"namespace": "lane_data", "value": laneData(d, m.filamentIDs()),
 	}})
+}
+
+func (m *module) accessCodeRoute(w http.ResponseWriter, r *http.Request) {
+	d, err := m.device(r)
+	if err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	if err := m.checkOperateAccess(r.Context(), routesapi.PrincipalOf(r), d.ID); err != nil {
+		writeQueueAccessError(w, err)
+		return
+	}
+	code, err := m.accessCodeFor(d.ID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{
+			"code": -1, "message": "could not generate the access code",
+		}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{"code": code}})
+}
+
+func (m *module) rotateAccessCodeRoute(w http.ResponseWriter, r *http.Request) {
+	d, err := m.device(r)
+	if err != nil {
+		writeDeviceError(w, err)
+		return
+	}
+	if err := m.checkOperateAccess(r.Context(), routesapi.PrincipalOf(r), d.ID); err != nil {
+		writeQueueAccessError(w, err)
+		return
+	}
+	code, err := m.rotateAccessCode(d.ID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{
+			"code": -1, "message": "could not rotate the access code",
+		}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{"code": code, "rotated": true}})
 }
 
 func queueHandoffRequested(r *http.Request) bool {

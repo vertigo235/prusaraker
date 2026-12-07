@@ -276,6 +276,122 @@ class PermissionRequestTests(unittest.TestCase):
         self.assertEqual(len(calls[0]["fs_create"]), 1)
         self.assertEqual(len(calls[0]["fs_delete"]), 1)
 
+    def test_requested_network_urls_adds_preset_origin(self):
+        m = load_agent()
+        preset = types.SimpleNamespace(
+            config_value=lambda key: {"print_host": "http://192.168.1.15:8090/api/v1/modules/com.github.aux.vertigo235.prusaraker/GUID-1"}.get(key)
+        )
+        m.orca.host.preset_bundle = lambda: types.SimpleNamespace(current_printer_preset=lambda: preset)
+        urls = m._requested_network_urls(["", "http://connect.example.com:12345/ignored"])
+        self.assertIn("http://192.168.1.15:8090", urls)
+        self.assertIn("http://connect.example.com:12345", urls)
+        self.assertEqual(urls[0], "http://127.0.0.1")
+
+    def test_requested_network_urls_ignores_invalid_preset(self):
+        m = load_agent()
+        preset = types.SimpleNamespace(
+            config_value=lambda key: {"print_host": "not a host with spaces"}.get(key)
+        )
+        m.orca.host.preset_bundle = lambda: types.SimpleNamespace(current_printer_preset=lambda: preset)
+        urls = m._requested_network_urls([])
+        self.assertEqual(urls, ["http://127.0.0.1", "http://localhost"])
+
+    def test_requested_network_urls_grants_schemeless_preset_origin(self):
+        m = load_agent()
+        preset = types.SimpleNamespace(
+            config_value=lambda key: {"print_host": "192.168.1.15:8068"}.get(key)
+        )
+        m.orca.host.preset_bundle = lambda: types.SimpleNamespace(current_printer_preset=lambda: preset)
+        urls = m._requested_network_urls([])
+        self.assertIn("http://192.168.1.15:8068", urls)
+
+    def test_requested_network_urls_deduplicates_localhost_preset(self):
+        m = load_agent()
+        preset = types.SimpleNamespace(
+            config_value=lambda key: {"print_host": "http://localhost:8090/api/v1/modules/com.github.aux.vertigo235.prusaraker/GUID-1"}.get(key)
+        )
+        m.orca.host.preset_bundle = lambda: types.SimpleNamespace(current_printer_preset=lambda: preset)
+        urls = m._requested_network_urls([])
+        self.assertEqual(urls, ["http://127.0.0.1", "http://localhost", "http://localhost:8090"])
+
+    def test_schemeless_preset_host_defaults_to_http(self):
+        m = load_agent()
+        preset = types.SimpleNamespace(
+            config_value=lambda key: {"print_host": "192.168.1.15:8068"}.get(key)
+        )
+        m.orca.host.preset_bundle = lambda: types.SimpleNamespace(current_printer_preset=lambda: preset)
+        agent = m.PrusaRakerAgent()
+        params = types.SimpleNamespace(
+            dev_id="192.168.1.15:8068", host="192.168.1.15", port="8068",
+            use_ssl=False, password="key", ca_file="",
+        )
+        self.assertEqual(agent._resolve_base_url(params), "http://192.168.1.15:8068")
+
+    def test_connect_printer_accepts_schemeless_preset_host_by_default(self):
+        m = load_agent()
+        preset = types.SimpleNamespace(
+            config_value=lambda key: {"print_host": "192.168.1.15:8068"}.get(key)
+        )
+        m.orca.host.preset_bundle = lambda: types.SimpleNamespace(current_printer_preset=lambda: preset)
+        agent = m.PrusaRakerAgent()
+        params = types.SimpleNamespace(
+            dev_id="192.168.1.15:8068", host="192.168.1.15", port="8068",
+            use_ssl=False, password="key", ca_file="",
+        )
+        self.assertEqual(agent.connect_printer(params), m.SUCCESS)
+
+    def test_bound_device_takes_precedence_over_preset(self):
+        m = load_agent()
+        preset = types.SimpleNamespace(
+            config_value=lambda key: {"print_host": "http://preset.example.com:8090/path/GUID"}.get(key)
+        )
+        m.orca.host.preset_bundle = lambda: types.SimpleNamespace(current_printer_preset=lambda: preset)
+        agent = m.PrusaRakerAgent()
+        bind_target = types.SimpleNamespace()
+        agent.bind_detect("192.168.1.15:8068", None, bind_target)
+        params = types.SimpleNamespace(
+            dev_id="192.168.1.15:8068", host="192.168.1.15", port="8068",
+            use_ssl=False, password="key", ca_file="",
+        )
+        url = agent._resolve_base_url(params)
+        self.assertEqual(url, "http://192.168.1.15:8068")
+
+    def test_bound_device_accepts_full_url(self):
+        m = load_agent()
+        agent = m.PrusaRakerAgent()
+        agent.bind_detect(
+            "http://192.168.1.15:8090/api/v1/modules/com.github.aux.vertigo235.prusaraker/GUID-1",
+            None, types.SimpleNamespace(),
+        )
+        params = types.SimpleNamespace(
+            dev_id="192.168.1.15:8090", host="192.168.1.15", port="8090",
+            use_ssl=False, password="key", ca_file="",
+        )
+        url = agent._resolve_base_url(params)
+        self.assertTrue(url.startswith("http://192.168.1.15:8090/api/v1/modules/"))
+
+    def test_bound_device_mismatch_falls_through_to_preset(self):
+        m = load_agent()
+        preset = types.SimpleNamespace(
+            config_value=lambda key: {"print_host": "http://preset.example.com:8090/path/GUID"}.get(key)
+        )
+        m.orca.host.preset_bundle = lambda: types.SimpleNamespace(current_printer_preset=lambda: preset)
+        agent = m.PrusaRakerAgent()
+        agent.bind_detect("192.168.1.15:8068", None, types.SimpleNamespace())
+        params = types.SimpleNamespace(
+            dev_id="preset.example.com:8090", host="preset.example.com", port="8090",
+            use_ssl=False, password="key", ca_file="",
+        )
+        url = agent._resolve_base_url(params)
+        self.assertTrue(url.startswith("http://preset.example.com:8090/"))
+
+    def test_disconnect_clears_bound_device(self):
+        m = load_agent()
+        agent = m.PrusaRakerAgent()
+        agent.bind_detect("192.168.1.15:8068", None, types.SimpleNamespace())
+        agent.disconnect_printer()
+        self.assertEqual(agent._bound_dev_id, "")
+
     def test_local_permissions_fall_back_to_legacy_signature(self):
         m = load_agent()
         calls = []
@@ -288,3 +404,81 @@ class PermissionRequestTests(unittest.TestCase):
         self.assertEqual(calls[0]["network_http"], ["http://127.0.0.1", "http://localhost"])
         self.assertEqual(calls[1]["network"], ["http://127.0.0.1", "http://localhost"])
         self.assertNotIn("fs_create", calls[1])
+
+class CredentialAliasTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_agent()
+
+    def test_access_code_maps_to_api_key(self):
+        key = self.m._resolve_api_key("bindcode123456", {"access_key_map": {"bindcode123456": "pcl_realkey"}})
+        self.assertEqual(key, "pcl_realkey")
+
+    def test_unknown_credential_passes_through_unchanged(self):
+        self.assertEqual(self.m._resolve_api_key("pcl_directkey", {"access_key_map": {}}), "pcl_directkey")
+
+    def test_empty_credential_stays_empty(self):
+        self.assertEqual(self.m._resolve_api_key("", {"access_key_map": {}}), "")
+
+    def test_malformed_mapping_falls_back_to_identity(self):
+        self.assertEqual(self.m._resolve_api_key("somecode", {"access_key_map": "not-a-dict"}), "somecode")
+
+
+class BindDetectTests(unittest.TestCase):
+    def _agent(self):
+        m = load_agent()
+        agent = m.PrusaRakerAgent()
+        agent.get_config = lambda: "{}"
+        agent.orca_host = types.SimpleNamespace(preset_bundle=lambda: None)
+        return agent
+
+    def test_detect_dev_id_is_host_port_for_full_url(self):
+        agent = self._agent()
+        detect = types.SimpleNamespace()
+        agent.bind_detect("http://192.168.1.15:8090/foo", "", detect)
+        self.assertEqual(detect.dev_id, "192.168.1.15:8090")
+
+    def test_detect_dev_id_is_unchanged_for_bare_host_port(self):
+        agent = self._agent()
+        detect = types.SimpleNamespace()
+        agent.bind_detect("192.168.1.15:8090", "", detect)
+        self.assertEqual(detect.dev_id, "192.168.1.15:8090")
+
+    def test_bind_detect_preserves_full_url_in_bound_dev_id(self):
+        agent = self._agent()
+        detect = types.SimpleNamespace()
+        agent.bind_detect("http://192.168.1.15:8090", "", detect)
+        self.assertEqual(agent._bound_dev_id, "http://192.168.1.15:8090")
+
+    def test_connect_with_full_url_bind_does_not_wipe_binding(self):
+        m = load_agent()
+        agent = self._agent()
+
+        class FakeParams(types.SimpleNamespace):
+            password = ""
+            dev_id = "192.168.1.15:8090"
+            ca_file = ""
+
+        agent.bind_detect("http://192.168.1.15:8090", "", types.SimpleNamespace())
+
+        def fake_run_connection(generation, stop, base_url, api_key, ca_file, dev_id):
+            pass  # prevent polling immediately returning
+
+        agent._run_connection = fake_run_connection
+        agent._stop_connection(clear_binding=False)
+        result = agent.connect_printer(FakeParams())
+        self.assertEqual(result, m.SUCCESS)
+        self.assertEqual(agent._bound_dev_id, "http://192.168.1.15:8090")
+
+class IPv6NormalizationTests(unittest.TestCase):
+    def test_ipv6_url_and_bare_form_normalize_consistently(self):
+        m = load_agent()
+        url = "http://[::1]/api/v1/modules/com.github.aux.vertigo235.prusaraker/PRINTER_ID"
+        dev_id = m._endpoint_dev_id(url)
+        self.assertEqual(m._normalize_dev_id(dev_id), m._normalize_dev_id("[::1]"))
+
+    def test_ipv6_with_port_variants_normalize_consistently(self):
+        m = load_agent()
+        dev_id = m._endpoint_dev_id("http://[::1]:8090/path")
+        self.assertEqual(m._normalize_dev_id(dev_id), m._normalize_dev_id("[::1]:8090"))
+        self.assertEqual(m._normalize_dev_id(dev_id), m._normalize_dev_id("::1:8090"))

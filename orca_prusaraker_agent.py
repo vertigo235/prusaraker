@@ -5,7 +5,7 @@
 # name = "PrusaRaker Printer Agent"
 # description = "Connects OrcaSlicer to PrusaRaker through the full Moonraker host URL."
 # author = "vertigo235"
-# version = "0.2.2"
+# version = "0.2.6"
 # ///
 """Python printer agent for the PrusaRaker Moonraker-compatible module."""
 
@@ -71,6 +71,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         self._dispatch_lock = threading.Lock()
         self._stop = threading.Event()
         self._poller = None
+        self._bound_dev_id = ""
         self._generation = 0
         self._base_url = ""
         self._api_key = ""
@@ -91,7 +92,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         return orca.printer_agent.AgentInfo(
             "prusaraker",
             "PrusaRaker",
-            "0.2.2",
+            "0.2.6",
             "Moonraker-compatible Prusa Connect printer agent",
         )
 
@@ -101,8 +102,14 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         return orca.printer_agent.FilamentSyncMode.Subscription
 
     def connect_printer(self, params):
-        self._stop_connection()
-        base_url = self._resolve_base_url(params)
+        self._stop_connection(clear_binding=False)
+        try:
+            base_url = self._resolve_base_url(params)
+        except Exception as error:
+            # The preset points at the Moonraker bridge (bare host:port) or an
+            # invalid URL. The agent needs the full PrusaRaker module URL.
+            print(f"[prusaraker agent] connect failed: {error}", file=__import__("sys").stderr)
+            return CONNECT_FAILED
         if not base_url or not params.dev_id or _normalize_dev_id(_endpoint_dev_id(base_url)) != _normalize_dev_id(params.dev_id):
             return CONNECT_FAILED
 
@@ -113,7 +120,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
                 stop = threading.Event()
                 self._stop = stop
                 self._base_url = base_url
-                self._api_key = params.password or ""
+                self._api_key = _resolve_api_key(params.password, self._read_config())
                 self._ca_file = params.ca_file or ""
                 self._server_version = "0.1.0"
                 self._ready_generation = None
@@ -129,10 +136,10 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         return SUCCESS
 
     def disconnect_printer(self):
-        self._stop_connection()
+        self._stop_connection(clear_binding=True)
         return SUCCESS
 
-    def _stop_connection(self):
+    def _stop_connection(self, clear_binding=False):
         with self._dispatch_lock:
             with self._lock:
                 self._generation += 1
@@ -145,6 +152,8 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
                 self._server_version = "0.1.0"
                 self._ready_generation = None
                 self._dev_id = ""
+                if clear_binding:
+                    self._bound_dev_id = ""
         stop.set()
         if poller and poller is not threading.current_thread():
             poller.join(timeout=2)
@@ -190,10 +199,14 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         return True
 
     def bind_detect(self, dev_ip, sec_link, detect):
-        detect.dev_id = dev_ip
+        # Orca stores dev_id as the machine identity (host:port), while the full
+        # URL is retained for resolution. Both come from dev_ip.
+        detect.dev_id = _endpoint_dev_id(dev_ip) if "://" in dev_ip else _normalize_dev_id(dev_ip)
         detect.dev_name = dev_ip
         detect.connect_type = "lan"
         detect.bind_state = "free"
+        with self._lock:
+            self._bound_dev_id = dev_ip
         return SUCCESS
 
     def get_user_selected_machine(self):
@@ -333,7 +346,35 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         self._on_server_error = callback
         return SUCCESS
 
+    def _bound_base_url(self, params, dev_id):
+        """Returns the URL for a device bound through the bind flow.
+
+        Accepts a bare host[:port] or a full URL. Binding through the Moonraker
+        bridge proxy (bare host:port) uses the proxy's path rewriting.
+        """
+        with self._lock:
+            bound = self._bound_dev_id
+        if not bound:
+            return ""
+        if "://" in bound:
+            url = _validate_base_url(bound)
+            parsed = urllib.parse.urlsplit(url)
+            host = parsed.hostname or ""
+            port = parsed.port
+            dev_bound = host if port is None else f"{host}:{port}"
+            if dev_id and _normalize_dev_id(dev_bound) != _normalize_dev_id(dev_id):
+                return ""
+            return url
+        if dev_id and _normalize_dev_id(bound) != _normalize_dev_id(dev_id):
+            return ""
+        scheme = "https" if params.use_ssl else "http"
+        return _validate_base_url(f"{scheme}://{bound}")
+
     def _resolve_base_url(self, params):
+        bound = self._bound_base_url(params, params.dev_id)
+        if bound:
+            return bound
+
         config = self._read_config()
         configured = config.get("base_url", "")
         if configured:
@@ -348,6 +389,9 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         except Exception:
             pass
         if print_host:
+            if "://" not in print_host:
+                scheme = "https" if params.use_ssl else "http"
+                print_host = f"{scheme}://{print_host}"
             validated = _validate_base_url(print_host)
             parsed = urllib.parse.urlsplit(validated)
             effective_port = preset_port or params.port
@@ -807,6 +851,22 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             connection.close()
 
 
+def _resolve_api_key(value, config):
+    """Resolve the machine credential to the real API credential.
+
+    The bind dialog accepts an alphanumeric access code; the plugin maps it
+    through the config `access_key_map` (access code -> API key). Values not in
+    the map are used as-is.
+    """
+    if not value:
+        return ""
+    mapping = config.get("access_key_map", {}) if isinstance(config, dict) else {}
+    if isinstance(mapping, dict) and value in mapping:
+        mapped = mapping[value]
+        return mapped if isinstance(mapped, str) and mapped else ""
+    return value
+
+
 def _normalize_dev_id(value):
     raw = str(value or "")
     parsed = urllib.parse.urlsplit("//" + raw)
@@ -924,13 +984,57 @@ def _normalize_color(value):
     return text.upper()
 
 
-def _request_permissions_for_local_deployment():
-    # The local deployment listens on localhost. The permission is host-scoped,
-    # so this avoids granting arbitrary network access. Likewise, keep the
-    # filesystem grant limited to the system temporary directory.
+def _origin_for(value):
+    """Normalizes a URL (schemeless host:port accepted) and returns its origin."""
+    if not value:
+        return ""
+    value = str(value).strip()
+    if value and "://" not in value:
+        value = "http://" + value
+    origin = _network_origin(value)
+    return origin
+
+
+def _network_origin(value):
+    """Returns the scheme://host[:port] origin for a valid HTTP(S) URL."""
+    try:
+        validated = _validate_base_url(value)
+    except Exception:
+        return ""
+    parsed = urllib.parse.urlsplit(validated)
+    host = parsed.hostname or ""
+    if not host:
+        return ""
+    port = parsed.port
+    if port is None:
+        return f"{parsed.scheme}://{host}"
+    return f"{parsed.scheme}://{host}:{port}"
+
+
+def _requested_network_urls(extra_urls=()):
+    # The plugin server-side URL is host-scoped, so grant only the origins it
+    # actually talks to: the preset's print_host plus the configured
+    # base/connect URLs. This avoids granting arbitrary network access.
+    origins = ["http://127.0.0.1", "http://localhost"]
+    seen = {origin.lower() for origin in origins}
+    try:
+        preset = orca.host.preset_bundle().current_printer_preset()
+        extra_urls = (preset.config_value("print_host") or "", *extra_urls)
+    except Exception:
+        pass
+    for value in extra_urls:
+        origin = _origin_for(value)
+        if origin and origin.lower() not in seen:
+            seen.add(origin.lower())
+            origins.append(origin)
+    return origins
+
+
+def _request_permissions_for_local_deployment(extra_urls=()):
+    # Likewise keep the filesystem grant limited to the system temporary directory.
     temp_dir = os.path.normpath(tempfile.gettempdir())
     temp_tree = temp_dir.rstrip(os.sep) + "/*"
-    network_urls = ["http://127.0.0.1", "http://localhost"]
+    network_urls = _requested_network_urls(extra_urls)
     try:
         orca.request_permissions(
             network_http=network_urls,
@@ -954,5 +1058,12 @@ def _request_permissions_for_local_deployment():
 @orca.plugin
 class PrusaRakerPlugin(orca.base):
     def register_capabilities(self):
-        _request_permissions_for_local_deployment()
+        config = {}
+        try:
+            value = json.loads(self.get_config())
+            config = value if isinstance(value, dict) else {}
+        except Exception:
+            config = {}
+        extra = [str(config.get(key, "")) for key in ("base_url", "connect_base_url")]
+        _request_permissions_for_local_deployment(extra)
         orca.register_capability(PrusaRakerAgent)
