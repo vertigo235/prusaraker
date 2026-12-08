@@ -5,7 +5,7 @@
 # name = "PrusaRaker Printer Agent"
 # description = "Connects OrcaSlicer to PrusaRaker through the full Moonraker host URL."
 # author = "vertigo235"
-# version = "0.2.6"
+# version = "0.3.11"
 # ///
 """Python printer agent for the PrusaRaker Moonraker-compatible module."""
 
@@ -92,7 +92,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         return orca.printer_agent.AgentInfo(
             "prusaraker",
             "PrusaRaker",
-            "0.2.6",
+            "0.3.11",
             "Moonraker-compatible Prusa Connect printer agent",
         )
 
@@ -201,7 +201,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
     def bind_detect(self, dev_ip, sec_link, detect):
         # Orca stores dev_id as the machine identity (host:port), while the full
         # URL is retained for resolution. Both come from dev_ip.
-        detect.dev_id = _endpoint_dev_id(dev_ip) if "://" in dev_ip else _normalize_dev_id(dev_ip)
+        detect.dev_id = _endpoint_dev_id(dev_ip) if _has_scheme(dev_ip) else _normalize_dev_id(dev_ip)
         detect.dev_name = dev_ip
         detect.connect_type = "lan"
         detect.bind_state = "free"
@@ -356,7 +356,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
             bound = self._bound_dev_id
         if not bound:
             return ""
-        if "://" in bound:
+        if _has_scheme(bound):
             url = _validate_base_url(bound)
             parsed = urllib.parse.urlsplit(url)
             host = parsed.hostname or ""
@@ -389,7 +389,7 @@ class PrusaRakerAgent(orca.printer_agent.PrinterAgentBase):
         except Exception:
             pass
         if print_host:
-            if "://" not in print_host:
+            if not _has_scheme(print_host):
                 scheme = "https" if params.use_ssl else "http"
                 print_host = f"{scheme}://{print_host}"
             validated = _validate_base_url(print_host)
@@ -897,6 +897,10 @@ def _endpoint_dev_id(value):
     return f"{host}:{parsed.port}"
 
 
+def _has_scheme(value):
+    """True when value is already an http(s) URL (as opposed to a bare host:port)."""
+    return str(value or "").strip().lower().startswith(("http:", "https:"))
+
 def _validate_base_url(value):
     parsed = urllib.parse.urlsplit(value)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -989,7 +993,7 @@ def _origin_for(value):
     if not value:
         return ""
     value = str(value).strip()
-    if value and "://" not in value:
+    if value and not _has_scheme(value):
         value = "http://" + value
     origin = _network_origin(value)
     return origin

@@ -32,7 +32,7 @@ import (
 
 const (
 	name               = "prusaraker"
-	release            = extension.Version("0.3.10")
+	release            = extension.Version("0.3.11")
 	queueHandoffHeader = "X-PrusaRaker-Queue-Handoff"
 	queueHandoffQuery  = "prusaraker_queue_handoff"
 )

@@ -107,7 +107,7 @@ Install the release with the Prusa Connect binary while the server is stopped
 (or through the module-install API):
 
 ```sh
-prusa-connect module add github.com/vertigo235/prusaraker@0.3.9 \
+prusa-connect module add github.com/vertigo235/prusaraker@0.3.11 \
   -from /apps/prusaraker/dist -approve
 ```
 

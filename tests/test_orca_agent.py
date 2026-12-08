@@ -482,3 +482,36 @@ class IPv6NormalizationTests(unittest.TestCase):
         dev_id = m._endpoint_dev_id("http://[::1]:8090/path")
         self.assertEqual(m._normalize_dev_id(dev_id), m._normalize_dev_id("[::1]:8090"))
         self.assertEqual(m._normalize_dev_id(dev_id), m._normalize_dev_id("::1:8090"))
+
+class PartialSchemeTests(unittest.TestCase):
+    """A value with a scheme prefix but no slashes must not get a second one."""
+
+    def test_schemeless_partial_http_value_gets_no_double_scheme(self):
+        m = load_agent()
+        self.assertEqual(m._origin_for("http:192.168.1.15:8077"), "")
+
+    def test_init_origin_after_url_split(self):
+        m = load_agent()
+        # urlsplit drops the path after the colon but parses scheme fine with "://"
+        # this is the value orca itself chokes on when it is passed verbatim
+        self.assertTrue(m._has_scheme("http:192.168.1.15:8077"))
+        self.assertTrue(m._has_scheme("https://host:443/x"))
+        self.assertFalse(m._has_scheme("192.168.1.15:8077"))
+        self.assertFalse(m._has_scheme("localhost:8090"))
+
+    def test_resolve_base_url_does_not_double_partial_http_scheme(self):
+        m = load_agent()
+        preset = types.SimpleNamespace(
+            config_value=lambda key: {"print_host": "http:192.168.1.15:8077"}.get(key)
+        )
+        m.orca.host.preset_bundle = lambda: types.SimpleNamespace(current_printer_preset=lambda: preset)
+        agent = m.PrusaRakerAgent()
+        params = types.SimpleNamespace(
+            dev_id="192.168.1.15:8077", host="192.168.1.15", port="8077",
+            use_ssl=False, password="key", ca_file="",
+        )
+        # "http:192..." is still malformed (missing slashes): the plugin must not
+        # manufacture a new doubled-scheme URL out of it; the preset's host is
+        # then simply not usable, and validation fails instead
+        with self.assertRaises(Exception):
+            agent._resolve_base_url(params)
